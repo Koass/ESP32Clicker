@@ -1,0 +1,62 @@
+name: Build iOS IPA (ESP32Clicker)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - "ios/**"
+      - ".github/workflows/**"
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 检查 Xcode 环境
+        run: xcodebuild -version
+
+      - name: 编译未签名 iOS App（Release / iphoneos arm64）
+        run: |
+          xcodebuild build \
+            -project ios/ESP32Clicker/ESP32Clicker.xcodeproj \
+            -scheme ESP32Clicker \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: 打包 Payload 生成未签名 IPA
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/ESP32Clicker.app"
+          test -d "$APP_PATH"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          rm -rf Payload/ESP32Clicker.app/_CodeSignature
+          zip -qr ESP32Clicker-unsigned.ipa Payload
+          ls -lh ESP32Clicker-unsigned.ipa
+
+      - name: 上传 IPA 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ESP32Clicker-IPA
+          path: ESP32Clicker-unsigned.ipa
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: 生成安装指引摘要
+        run: |
+          {
+            echo "## ESP32Clicker IPA 打包成功"
+            echo ""
+            echo "在下方 Artifacts 区域下载 \`ESP32Clicker-IPA.zip\`，**解压后**得到 \`ESP32Clicker-unsigned.ipa\`。"
+            echo ""
+            echo "- **巨魔商店 (TrollStore) 用户**：无需签名，直接把 \`ESP32Clicker-unsigned.ipa\` 发到手机用 TrollStore 打开安装。"
+            echo "- **普通 iPhone 用户**：使用 Windows 版「爱思助手 → 工具箱 → IPA签名」用 Apple ID 签名后安装，或使用 SideStore / AltStore 签名安装（免费证书 7 天有效期，到期重签）。"
+          } >> "$GITHUB_STEP_SUMMARY"
