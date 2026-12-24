@@ -167,10 +167,13 @@ struct ContentView: View {
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundColor(.secondary)
                 }
-                Button("断开连接") {
-                    ble.disconnect()
+                HStack {
+                    Button("断开连接") { ble.disconnect() }
+                        .foregroundColor(.red)
+                    Spacer()
+                    Button("重置蓝牙配对") { ble.clearPairingAndReset() }
+                        .font(.footnote)
                 }
-                .foregroundColor(.red)
             } else {
                 Button(ble.isScanning ? "正在扫描（点击停止）" : "扫描并自动连接 ESP32-Mouse") {
                     if ble.isScanning {
@@ -198,6 +201,31 @@ struct ContentView: View {
                             Text("\(dev.rssi) dBm").font(.caption).foregroundColor(.secondary)
                         }
                     }
+                }
+            }
+        }
+
+        if ble.pairingErrorHint {
+            Section(header: Text("配对信息冲突（Peer removed pairing information）")) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("原因：手机或 ESP32 其中一方还留着旧的蓝牙密钥，两边对不上。请按下面顺序做：")
+                        .font(.caption)
+                    Text("① 去 iPhone「设置 → 蓝牙」，对 ESP32-Mouse 点「忽略此设备」，并把蓝牙开关关掉再打开一次。")
+                        .font(.caption)
+                    Text("② 如果下方按钮可点击，先点它清空 ESP32 端残留密钥（ESP32 会自动重启）。")
+                        .font(.caption)
+                    Text("③ 回到「设置 → 蓝牙」重新点击 ESP32-Mouse 配对，配对成功后再回 App 点扫描连接。")
+                        .font(.caption)
+                }
+                Button("清除 ESP32 端配对记录并重启") {
+                    ble.clearPairingAndReset()
+                }
+                .disabled(!ble.isChannelReady)
+                .foregroundColor(.red)
+                if !ble.isChannelReady {
+                    Text("控制通道未连接时无法远程清除，也可在电脑上重刷固件或给 ESP32 断电重插，或先用其他设备 nRF Connect 发送 CLEARBONDS 指令。")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                 }
             }
         }

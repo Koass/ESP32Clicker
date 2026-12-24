@@ -28,6 +28,8 @@
  *   AT <targetEpochMs> <intervalMs> <times> [absX absY]
  *                                         -> 在目标 Unix 时间(ms)准点开始连点，可选附带绝对坐标
  *   STOP                                  -> 停止所有连点/定时任务并松开鼠标按键
+ *   CLEARBONDS                            -> 清空 ESP32 保存的所有配对密钥并重启（修 Peer removed pairing information）
+ *   板载 BOOT 键：短按=单击，长按 1.5s=开关连点，长按 5s=清空所有配对密钥并重启
  */
 
 #include <Arduino.h>
@@ -162,6 +164,7 @@ String   g_serialLine;
 bool     g_btnLastState   = HIGH;
 uint32_t g_btnPressStart  = 0;
 bool     g_btnLongFired   = false;
+bool     g_btnBondsFired  = false;
 
 void notifyText(const String& msg);
 void sendRelReport(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel);
@@ -297,6 +300,16 @@ void handleCommand(String cmd) {
 
   if (cmd == "PING") {
     notifyText("PONG HID-MOUSE READY");
+  } else if (cmd == "CLEARBONDS") {
+    // 清除本机保存的全部蓝牙配对密钥（解决 iPhone 忽略设备/全片刷机后密钥不匹配报 Peer removed pairing information）
+    stopJob(false);
+    releaseAllButtons();
+    int cnt = NimBLEDevice::getNumBonds();
+    bool ok = NimBLEDevice::deleteAllBonds();
+    notifyText(ok ? ("OK CLEARBONDS cleared " + String(cnt) + " bonds, rebooting") : "ERR clear bonds failed");
+    Serial.flush();
+    delay(350); // 留出时间把 NUS 通知发给 App
+    esp_restart(); // 重启后广播干净状态，NVS 已由协议栈清空
   } else if (cmd == "STOP") {
     stopJob(true);
   } else if (cmd == "TAP") {
@@ -541,6 +554,15 @@ void handleBootButton() {
   if (g_btnLastState == HIGH && state == LOW) {
     g_btnPressStart = now;
     g_btnLongFired = false;
+    g_btnBondsFired = false;
+  } else if (state == LOW && !g_btnBondsFired && (now - g_btnPressStart >= 5000)) {
+    // 长按 BOOT 满 5 秒：清空全部蓝牙配对记录并重启（手机端请先忽略此设备）
+    g_btnBondsFired = true;
+    Serial.println("[BT] 长按 5 秒：清空全部配对密钥并重启");
+    releaseAllButtons();
+    NimBLEDevice::deleteAllBonds();
+    delay(200);
+    esp_restart();
   } else if (state == LOW && !g_btnLongFired && (now - g_btnPressStart >= 1500)) {
     g_btnLongFired = true;
     if (g_job.active) {
@@ -558,6 +580,16 @@ void handleBootButton() {
 }
 
 class ServerCallbacks : public NimBLEServerCallbacks {
+  void onAuthenticationComplete(NimBLEConnInfo& connInfo) override {
+    // 若配对/链路加密认证后仍未加密成功，说明双方密钥记录不一致：清掉这个设备的残留密钥，下次重连走干净配对
+    if (!connInfo.isEncrypted()) {
+      Serial.println("[BT] 认证未完成加密，自动清理该设备的残留配对记录");
+      NimBLEDevice::deleteBond(connInfo.getAddress());
+    } else {
+      Serial.println("[BT] 配对/加密认证成功");
+    }
+  }
+
   void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
     Serial.println("[BLE] 有设备连接");
     if (pServer->getConnectedCount() < 3) {
@@ -601,7 +633,7 @@ void setup() {
   delay(200);
   pinMode(BOOT_PIN, INPUT_PULLUP);
 
-  Serial.println("=== ESP32-C3 HID Clicker v2 启动 ===");
+  Serial.println("=== ESP32-C3 HID Clicker v2.1 启动 ===");
 
   NimBLEDevice::init(DEVICE_NAME);
   NimBLEDevice::setSecurityAuth(true, false, true);
@@ -633,7 +665,7 @@ void setup() {
   pAdv->start();
 
   Serial.println("广播已开启：设备名 ESP32-Mouse");
-  Serial.println("新功能指令：MOVEAT / TAPAT / AUTOAT / MOVECLICK / TIME / NOW / AT");
+  Serial.println("新功能指令：MOVEAT / TAPAT / AUTOAT / MOVECLICK / TIME / NOW / AT / CLEARBONDS");
 }
 
 void loop() {

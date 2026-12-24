@@ -36,6 +36,7 @@ final class BLEController: NSObject, ObservableObject {
     @Published var isScheduledWaiting = false
     @Published var connectedDeviceName = ""
     @Published var lastReply = "暂无"
+    @Published var pairingErrorHint = false
     @Published var discoveredDevices: [DiscoveredDevice] = []
     @Published var logs: [LogItem] = []
 
@@ -87,6 +88,7 @@ final class BLEController: NSObject, ObservableObject {
             return
         }
         manualDisconnect = false
+        pairingErrorHint = false
         discoveredDevices.removeAll()
 
         let alreadyConnected = centralManager.retrieveConnectedPeripherals(withServices: [hidServiceUUID])
@@ -212,6 +214,14 @@ final class BLEController: NSObject, ObservableObject {
 
     func queryClock() {
         send("NOW")
+    }
+
+    /// 清除 ESP32 端保存的所有配对密钥并让它重启（解决 Peer removed pairing information）
+    func clearPairingAndReset() {
+        appendLog("正在下发 CLEARBONDS 清空 ESP32 端配对密钥，设备随后会自动重启...")
+        statusText = "已下发清除配对，设备重启后将自动重连..."
+        pairingErrorHint = false
+        send("CLEARBONDS")
     }
 
     /// 两段式精确对时：第 1 次测链路 RTT，第 2 次按单程延迟（RTT/2）补偿后写入手机标准 Unix 时间。
@@ -447,12 +457,22 @@ extension BLEController: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         clearPeripheralState()
-        statusText = "连接失败：\(error?.localizedDescription ?? "未知错误")"
-        appendLog("连接失败：\(error?.localizedDescription ?? "未知错误")")
+        let desc = error?.localizedDescription ?? "未知错误"
+        statusText = "连接失败：\(desc)"
+        appendLog("连接失败：\(desc)")
+        if desc.lowercased().contains("pairing") || desc.contains("配对") {
+            pairingErrorHint = true
+            // 配对信息不一致时，放弃本机保存的旧 UUID 自动回连，改用重新扫描配对
+            UserDefaults.standard.removeObject(forKey: savedPeripheralKey)
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         appendLog("连接断开\(error != nil ? "（\(error!.localizedDescription)）" : "")")
+        if let err = error, (err.localizedDescription.lowercased().contains("pairing") || err.localizedDescription.contains("配对")) {
+            pairingErrorHint = true
+            UserDefaults.standard.removeObject(forKey: savedPeripheralKey)
+        }
         clearPeripheralState()
         isScanning = false
 
@@ -501,6 +521,7 @@ extension BLEController: CBPeripheralDelegate {
 
         if rxCharacteristic != nil && txCharacteristic != nil {
             isChannelReady = true
+            pairingErrorHint = false
             connectedDeviceName = peripheral.name ?? Self.targetDeviceName
             statusText = "已连接控制通道，可以发送指令"
             appendLog("NUS 控制通道就绪！")
@@ -530,6 +551,9 @@ extension BLEController: CBPeripheralDelegate {
             lastReply = clean
             appendLog("← \(clean)")
 
+            if clean.hasPrefix("OK CLEARBONDS") {
+                clockSynced = false
+            }
             if clean.hasPrefix("OK TIME") || clean.hasPrefix("OK NOW") {
                 handleClockReply(clean)
             } else if clean.hasPrefix("OK AT in ") {
