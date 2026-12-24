@@ -147,6 +147,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var config = LiveOCRConfig()
     private var status = LiveOCRStatus()
     private var perKeywordLastHit: [String: TimeInterval] = [:]
+    private var lastAnyClickTime: TimeInterval = 0
     private var bleClient: BLECommandClient?
     private var httpServer: LoopbackHTTPServer?
     private var bleReadyFlag = false
@@ -325,6 +326,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
 
         let now = Date().timeIntervalSince1970
+        if config.autoClick {
+            let minGap = config.effectiveGlobalClickGapSec
+            if now - lastAnyClickTime < minGap {
+                let remain = max(0.1, minGap - (now - lastAnyClickTime))
+                status.lastAction = String(format: "距下次自动点击还需 %.1f 秒（点击间隔生效中）", remain)
+                return
+            }
+        }
         for kw in keywords {
             let lastHitTime = perKeywordLastHit[kw] ?? 0
             if now - lastHitTime < config.cooldownSec {
@@ -345,6 +354,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                     let times = max(1, min(20, config.clickTimes))
                     let interval = max(50, min(1000, config.clickIntervalMs))
                     bleClient?.sendCommand("TAPAT \(xRaw) \(yRaw) \(times) \(interval)")
+                    lastAnyClickTime = now
                     status.lastAction = "已发送点击：(\(xRaw),\(yRaw)) x\(times)，蓝牙点击已下发"
                 }
                 return

@@ -9,6 +9,11 @@ struct LiveOCRConfig: Codable {
     var clickTimes: Int = 1
     var clickIntervalMs: Int = 120
     var peripheralName: String = "ESP32-Mouse"
+    var globalClickGapSec: Double? = nil // 两次任意自动点击之间的最小间隔（秒），可选以兼容旧存档
+
+    var effectiveGlobalClickGapSec: Double {
+        max(0.5, min(60.0, globalClickGapSec ?? 3.0))
+    }
 
     var keywordList: [String] {
         let separators = CharacterSet(charactersIn: "\n\r,，;；、")

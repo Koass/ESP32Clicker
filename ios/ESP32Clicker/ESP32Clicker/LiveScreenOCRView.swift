@@ -1,3 +1,4 @@
+import UIKit
 import SwiftUI
 import ReplayKit
 
@@ -25,6 +26,8 @@ struct LiveScreenOCRView: View {
     @State private var intervalSec: Double = 1.0
     @State private var cooldownSec: Double = 4.0
     @State private var clickTimes: Int = 1
+    @State private var clickIntervalMs: Double = 150
+    @State private var globalClickGapSec: Double = 3.0
 
     @State private var statusObj = LiveOCRStatus()
     @State private var bridgeOnline: Bool = false
@@ -32,10 +35,15 @@ struct LiveScreenOCRView: View {
     @State private var timer: Timer? = nil
     @State private var busy = false
 
+    private func hideKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
     private func currentConfig() -> LiveOCRConfig {
         LiveOCRConfig(keywordsText: keywordsText, autoClick: autoClick,
                       intervalSec: intervalSec, cooldownSec: cooldownSec,
-                      clickTimes: clickTimes, clickIntervalMs: 120, peripheralName: "ESP32-Mouse")
+                      clickTimes: clickTimes, clickIntervalMs: Int(clickIntervalMs), peripheralName: "ESP32-Mouse",
+                      globalClickGapSec: globalClickGapSec)
     }
 
     private func syncRound() {
@@ -81,17 +89,30 @@ struct LiveScreenOCRView: View {
                 }
 
                 Section(header: Text("2. 识别什么字、怎么点")) {
-                    TextEditor(text: $keywordsText).frame(minHeight: 70, maxHeight: 100)
-                    Text("每行一个关键词（或逗号分隔），按从上到下的优先级顺序匹配第一个命中的文字。")
-                        .font(.caption2).foregroundColor(.secondary)
-                    Toggle("识别到后自动点击（先关掉测试识别准度）", isOn: $autoClick).font(.subheadline)
                     HStack {
-                        Text("抓屏间隔 \(String(format: "%.1f", intervalSec))s").font(.subheadline)
-                        Slider(value: $intervalSec, in: 0.5...3.0, step: 0.1)
+                        Text("目标关键词（每行一个）").font(.caption).foregroundColor(.secondary)
+                        Spacer()
+                        Button("收起键盘") { hideKeyboard() }.font(.caption)
                     }
-                    HStack {
-                        Text("同词冷却 \(Int(cooldownSec))s").font(.subheadline)
-                        Slider(value: $cooldownSec, in: 1...15, step: 1)
+                    TextEditor(text: $keywordsText).frame(minHeight: 70, maxHeight: 100)
+                    Toggle("识别到后自动点击（先关掉测试识别准度）", isOn: $autoClick).font(.subheadline)
+                    VStack(spacing: 8) {
+                        HStack {
+                            Text("两次自动点击间隔 \(String(format: "%.1f", globalClickGapSec))s").font(.subheadline)
+                            Slider(value: $globalClickGapSec, in: 0.5...20, step: 0.5)
+                        }
+                        HStack {
+                            Text("抓屏识别间隔 \(String(format: "%.1f", intervalSec))s").font(.subheadline)
+                            Slider(value: $intervalSec, in: 0.5...3.0, step: 0.1)
+                        }
+                        HStack {
+                            Text("同词冷却 \(Int(cooldownSec))s").font(.subheadline)
+                            Slider(value: $cooldownSec, in: 1...15, step: 1)
+                        }
+                        HStack {
+                            Text("单下间隔 \(Int(clickIntervalMs))ms").font(.subheadline)
+                            Slider(value: $clickIntervalMs, in: 50...1000, step: 50)
+                        }
                     }
                     Stepper("每次命中点 \(clickTimes) 下", value: $clickTimes, in: 1...10).font(.subheadline)
                     Text("改完参数无需点按钮，只要扩展在跑且本页打开就会自动同步；切到其他 App 后按最后同步的参数继续运行。")
@@ -112,6 +133,12 @@ struct LiveScreenOCRView: View {
                 }
             }
             .navigationTitle("实时找字点击")
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成（收起键盘）") { hideKeyboard() }
+                }
+            }
             .onAppear {
                 syncRound()
                 timer?.invalidate()
