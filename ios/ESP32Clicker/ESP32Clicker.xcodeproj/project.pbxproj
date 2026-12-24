@@ -12,7 +12,37 @@
 		A10000060000000000000003 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000003 /* ContentView.swift */; };
 		A10000060000000000000004 /* OCRClicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000006 /* OCRClicker.swift */; };
 		A10000060000000000000005 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000007 /* Assets.xcassets */; };
+
+		B20000060000000000000001 /* SampleHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000020000000000000001 /* SampleHandler.swift */; };
+		B20000060000000000000002 /* LiveOCRShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000020000000000000004 /* LiveOCRShared.swift */; };
+		B20000060000000000000003 /* LiveOCRShared.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000020000000000000004 /* LiveOCRShared.swift */; };
+		B20000060000000000000004 /* LiveScreenOCRView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000020000000000000005 /* LiveScreenOCRView.swift */; };
+		B20000060000000000000005 /* ScreenOCRExtension.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = B20000020000000000000003 /* ScreenOCRExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		B20000090000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A10000010000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = B20000030000000000000001;
+			remoteInfo = ScreenOCRExtension;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		B20000040000000000000004 /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				B20000060000000000000005 /* ScreenOCRExtension.appex in Embed App Extensions */,
+			);
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		A10000020000000000000001 /* ESP32ClickerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESP32ClickerApp.swift; sourceTree = "<group>"; };
@@ -22,10 +52,24 @@
 		A10000020000000000000006 /* OCRClicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OCRClicker.swift; sourceTree = "<group>"; };
 		A10000020000000000000007 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A10000020000000000000005 /* ESP32Clicker.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ESP32Clicker.app; sourceTree = BUILT_PRODUCTS_DIR; };
+
+		B20000020000000000000001 /* SampleHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SampleHandler.swift; sourceTree = "<group>"; };
+		B20000020000000000000002 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		B20000020000000000000003 /* ScreenOCRExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ScreenOCRExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		B20000020000000000000004 /* LiveOCRShared.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveOCRShared.swift; sourceTree = "<group>"; };
+		B20000020000000000000005 /* LiveScreenOCRView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveScreenOCRView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		A10000040000000000000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+
+		B20000040000000000000001 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -40,6 +84,7 @@
 			children = (
 				A10000010000000000000003 /* ESP32Clicker */,
 				A10000010000000000000004 /* Products */,
+				B20000010000000000000001 /* ScreenOCRExtension */,
 			);
 			sourceTree = "<group>";
 		};
@@ -52,6 +97,8 @@
 				A10000020000000000000006 /* OCRClicker.swift */,
 				A10000020000000000000004 /* Info.plist */,
 				A10000020000000000000007 /* Assets.xcassets */,
+				B20000020000000000000004 /* LiveOCRShared.swift */,
+				B20000020000000000000005 /* LiveScreenOCRView.swift */,
 			);
 			path = ESP32Clicker;
 			sourceTree = "<group>";
@@ -60,8 +107,19 @@
 			isa = PBXGroup;
 			children = (
 				A10000020000000000000005 /* ESP32Clicker.app */,
+				B20000020000000000000003 /* ScreenOCRExtension.appex */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+
+		B20000010000000000000001 /* ScreenOCRExtension */ = {
+			isa = PBXGroup;
+			children = (
+				B20000020000000000000001 /* SampleHandler.swift */,
+				B20000020000000000000002 /* Info.plist */,
+			);
+			path = ScreenOCRExtension;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -74,15 +132,35 @@
 				A10000040000000000000001 /* Sources */,
 				A10000040000000000000002 /* Frameworks */,
 				A10000040000000000000003 /* Resources */,
+				B20000040000000000000004 /* Embed App Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				B200000A0000000000000001 /* PBXTargetDependency */,
 			);
 			name = ESP32Clicker;
 			productName = ESP32Clicker;
 			productReference = A10000020000000000000005 /* ESP32Clicker.app */;
 			productType = "com.apple.product-type.application";
+		};
+
+		B20000030000000000000001 /* ScreenOCRExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B20000070000000000000001 /* Build configuration list for PBXNativeTarget "ScreenOCRExtension" */;
+			buildPhases = (
+				B20000040000000000000003 /* Sources */,
+				B20000040000000000000001 /* Frameworks */,
+				B20000040000000000000002 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ScreenOCRExtension;
+			productName = ScreenOCRExtension;
+			productReference = B20000020000000000000003 /* ScreenOCRExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -96,6 +174,9 @@
 				TargetAttributes = {
 					A10000030000000000000001 = {
 						CreatedOnToolsVersion = 15.0;
+					};
+					B20000030000000000000001 = {
+						CreatedOnToolsVersion = 16.4;
 					};
 				};
 			};
@@ -127,6 +208,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+
+		B20000040000000000000002 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -138,10 +227,30 @@
 				A10000060000000000000002 /* BLEController.swift in Sources */,
 				A10000060000000000000003 /* ContentView.swift in Sources */,
 				A10000060000000000000004 /* OCRClicker.swift in Sources */,
+				B20000060000000000000003 /* LiveOCRShared.swift in Sources */,
+				B20000060000000000000004 /* LiveScreenOCRView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+
+		B20000040000000000000003 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B20000060000000000000001 /* SampleHandler.swift in Sources */,
+				B20000060000000000000002 /* LiveOCRShared.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		B200000A0000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = B20000030000000000000001 /* ScreenOCRExtension */;
+			targetProxy = B20000090000000000000001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		A10000080000000000000001 /* Debug */ = {
@@ -227,6 +336,61 @@
 			};
 			name = Release;
 		};
+
+		B20000080000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ScreenOCRExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.ESP32Clicker.ScreenOCR;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		B20000080000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ScreenOCRExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.ESP32Clicker.ScreenOCR;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -244,6 +408,16 @@
 			buildConfigurations = (
 				A10000080000000000000003 /* Debug */,
 				A10000080000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+
+		B20000070000000000000001 /* Build configuration list for PBXNativeTarget "ScreenOCRExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B20000080000000000000001 /* Debug */,
+				B20000080000000000000002 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

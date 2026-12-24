@@ -1,0 +1,204 @@
+import Foundation
+import Network
+
+struct LiveOCRConfig: Codable {
+    var keywordsText: String = "领取\n立即购买\n确定"
+    var autoClick: Bool = false
+    var intervalSec: Double = 1.0
+    var cooldownSec: Double = 4.0
+    var clickTimes: Int = 1
+    var clickIntervalMs: Int = 120
+    var peripheralName: String = "ESP32-Mouse"
+
+    var keywordList: [String] {
+        let separators = CharacterSet(charactersIn: "\n\r,，;；、")
+        return keywordsText
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+}
+
+struct LiveOCRStatus: Codable {
+    var broadcasting: Bool = false
+    var bleReady: Bool = false
+    var ocrFrames: Int = 0
+    var lastRecognized: [String] = []
+    var lastHit: String = "尚未命中目标文字"
+    var lastAction: String = "等待屏幕帧"
+    var updatedAt: TimeInterval = 0
+}
+
+// MARK: - 扩展端微型回环 HTTP 服务（127.0.0.1:18765，不依赖 App Groups）
+
+final class LoopbackHTTPServer {
+    private var listener: NWListener?
+    private let queue = DispatchQueue(label: "loopback.http.server")
+    private let onConfigData: (Data) -> Void
+    private let statusProvider: () -> Data
+
+    init(onConfigData: @escaping (Data) -> Void, statusProvider: @escaping () -> Data) {
+        self.onConfigData = onConfigData
+        self.statusProvider = statusProvider
+    }
+
+    func start() {
+        stop()
+        do {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: 18765)!)
+            l.newConnectionHandler = { [weak self] conn in
+                self?.handleConnection(conn)
+            }
+            l.stateUpdateHandler = { _ in }
+            l.start(queue: queue)
+            listener = l
+        } catch {
+            listener = nil
+        }
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+    }
+
+    private func handleConnection(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        receiveRequest(conn, buffer: Data())
+    }
+
+    private func receiveRequest(_ conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self = self else { conn.cancel(); return }
+            if error != nil { conn.cancel(); return }
+            var buf = buffer
+            if let data = data { buf.append(data) }
+
+            if let headerRange = buf.range(of: Data([13, 10, 13, 10])) {
+                let headerData = buf.subdata(in: 0..<headerRange.lowerBound)
+                let headerText = String(data: headerData, encoding: .utf8) ?? ""
+                let lines = headerText.components(separatedBy: "\r\n")
+                let firstLine = lines.first ?? ""
+                var contentLength = 0
+                for line in lines.dropFirst() {
+                    if line.lowercased().hasPrefix("content-length:") {
+                        contentLength = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
+                    }
+                }
+                let bodyStart = headerRange.upperBound
+                if buf.count - bodyStart >= contentLength || isComplete {
+                    let body = contentLength > 0 ? buf.subdata(in: bodyStart..<(bodyStart + min(contentLength, max(0, buf.count - bodyStart)))) : Data()
+                    if firstLine.hasPrefix("POST") {
+                        self.onConfigData(body)
+                        self.respond(conn, statusProvider())
+                    } else {
+                        self.respond(conn, statusProvider())
+                    }
+                    return
+                }
+            }
+
+            if isComplete {
+                self.respond(conn, self.statusProvider())
+                return
+            }
+            if buf.count > 262144 {
+                conn.cancel()
+                return
+            }
+            self.receiveRequest(conn, buffer: buf)
+        }
+    }
+
+    private func respond(_ conn: NWConnection, _ body: Data) {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        var packet = Data(head.utf8)
+        packet.append(body)
+        conn.send(content: packet, completion: .contentProcessed { _ in
+            conn.cancel()
+        })
+    }
+}
+
+// MARK: - 主 App 端回环客户端（用原始 TCP 发送 HTTP，不受 ATS 限制）
+
+enum LoopbackHTTPClient {
+    static func request(method: String, body: Data? = nil, completion: @escaping (Data?) -> Void) {
+        let q = DispatchQueue(label: "loopback.http.client")
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host("127.0.0.1"), port: NWEndpoint.Port(rawValue: 18765)!)
+        let conn = NWConnection(to: endpoint, using: .tcp)
+        let lock = NSLock()
+        var finished = false
+
+        func finishOnce(_ result: Data?) {
+            lock.lock()
+            let already = finished
+            finished = true
+            lock.unlock()
+            if already { return }
+            conn.cancel()
+            DispatchQueue.main.async { completion(result) }
+        }
+
+        q.asyncAfter(deadline: .now() + 1.5) {
+            finishOnce(nil)
+        }
+
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                var text = "\(method) /\(method == "POST" ? "config" : "status") HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+                let payload = body ?? Data()
+                if method == "POST" {
+                    text += "Content-Type: application/json\r\nContent-Length: \(payload.count)\r\n"
+                }
+                text += "\r\n"
+                var packet = Data(text.utf8)
+                packet.append(payload)
+                conn.send(content: packet, completion: .contentProcessed { _ in
+                    LoopbackHTTPClient.receiveAll(conn, buffer: Data(), finish: finishOnce)
+                })
+            case .failed, .cancelled:
+                finishOnce(nil)
+            default:
+                break
+            }
+        }
+        conn.start(queue: q)
+    }
+
+    private static func receiveAll(_ conn: NWConnection, buffer: Data, finish: @escaping (Data?) -> Void) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 131072) { data, _, isComplete, error in
+            if let data = data, !data.isEmpty {
+                var all = buffer
+                all.append(data)
+                if let headerRange = all.range(of: Data([13, 10, 13, 10])) {
+                    let headerData = all.subdata(in: 0..<headerRange.lowerBound)
+                    let headerText = String(data: headerData, encoding: .utf8) ?? ""
+                    var contentLength = -1
+                    for line in headerText.components(separatedBy: "\r\n") {
+                        if line.lowercased().hasPrefix("content-length:") {
+                            contentLength = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? -1
+                        }
+                    }
+                    if contentLength >= 0 && all.count - headerRange.upperBound >= contentLength {
+                        let body = all.subdata(in: headerRange.upperBound..<(headerRange.upperBound + contentLength))
+                        finish(body)
+                        return
+                    }
+                }
+                receiveAll(conn, buffer: all, finish: finish)
+            } else if isComplete || error != nil {
+                if let headerRange = buffer.range(of: Data([13, 10, 13, 10])) {
+                    finish(buffer.subdata(in: headerRange.upperBound..<buffer.count))
+                } else {
+                    finish(nil)
+                }
+            } else {
+                receiveAll(conn, buffer: buffer, finish: finish)
+            }
+        }
+    }
+}

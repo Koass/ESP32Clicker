@@ -39,6 +39,9 @@ struct ContentView: View {
 
             DeviceLogView()
                 .tabItem { Label("设备日志", systemImage: "antenna.radiowaves.left.and.right") }
+
+            LiveScreenOCRView()
+                .tabItem { Label("实时找字", systemImage: "eye.fill") }
         }
         .environmentObject(ocrVM)
         .environmentObject(coordState)

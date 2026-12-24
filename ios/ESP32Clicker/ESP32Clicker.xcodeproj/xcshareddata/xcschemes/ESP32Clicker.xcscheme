@@ -20,6 +20,20 @@
                ReferencedContainer = "container:ESP32Clicker.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "YES"
+            buildForProfiling = "YES"
+            buildForArchiving = "YES"
+            buildForAnalyzing = "YES">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "B20000030000000000000001"
+               BuildableName = "ScreenOCRExtension.appex"
+               BlueprintName = "ScreenOCRExtension"
+               ReferencedContainer = "container:ESP32Clicker.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
       </BuildActionEntries>
    </BuildAction>
    <TestAction
