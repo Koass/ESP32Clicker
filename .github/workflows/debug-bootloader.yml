@@ -6,32 +6,40 @@ jobs:
   build-bl:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    container: espressif/idf:v5.3.2
+    container:
+      image: espressif/idf:v5.3.2
+      options: --user root
     steps:
-      - name: Create minimal IDF project for bootloader
+      - name: Build debug bootloader with IDF env
+        shell: bash
         run: |
+          export IDF_PATH=/opt/esp/idf
+          source /opt/esp/idf/export.sh
           mkdir -p blproj/main
           cd blproj
           echo 'cmake_minimum_required(VERSION 3.16)' > CMakeLists.txt
           echo 'include($ENV{IDF_PATH}/tools/cmake/project.cmake)' >> CMakeLists.txt
           echo 'project(bl)' >> CMakeLists.txt
           echo 'idf_component_register()' > main/CMakeLists.txt
-          echo '' > main/main.c
+          echo 'void app_main(void) {}' > main/main.c
           cat > sdkconfig.defaults <<'EOF'
-          CONFIG_IDF_TARGET="esp32c3"
-          CONFIG_BOOTLOADER_LOG_LEVEL_DEBUG=y
-          CONFIG_BOOTLOADER_LOG_LEVEL=5
-          CONFIG_LOG_DEFAULT_LEVEL_DEBUG=y
-          CONFIG_LOG_DEFAULT_LEVEL=5
-          CONFIG_ESPTOOLPY_FLASHFREQ_40M=y
-          CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
-          EOF
-          sed -i 's/^          //' sdkconfig.defaults
+CONFIG_IDF_TARGET="esp32c3"
+CONFIG_BOOTLOADER_LOG_LEVEL_DEBUG=y
+CONFIG_BOOTLOADER_LOG_LEVEL=5
+CONFIG_LOG_DEFAULT_LEVEL_DEBUG=y
+CONFIG_LOG_DEFAULT_LEVEL=5
+CONFIG_ESPTOOLPY_FLASHFREQ_40M=y
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+EOF
           idf.py set-target esp32c3
-          echo "CONFIG_BOOTLOADER_LOG_LEVEL_DEBUG=y" >> sdkconfig
-          echo "CONFIG_BOOTLOADER_LOG_LEVEL=5" >> sdkconfig
-          echo "CONFIG_LOG_DEFAULT_LEVEL_DEBUG=y" >> sdkconfig
-          echo "CONFIG_LOG_DEFAULT_LEVEL=5" >> sdkconfig
+          python3 - <<'PY2'
+p = "sdkconfig"
+s = open(p).read()
+for k in ["CONFIG_BOOTLOADER_LOG_LEVEL_DEBUG", "CONFIG_BOOTLOADER_LOG_LEVEL=", "CONFIG_LOG_DEFAULT_LEVEL_DEBUG", "CONFIG_LOG_DEFAULT_LEVEL="]:
+    s = "\n".join(line for line in s.splitlines() if not line.startswith(k))
+s += "\nCONFIG_BOOTLOADER_LOG_LEVEL_DEBUG=y\nCONFIG_BOOTLOADER_LOG_LEVEL=5\nCONFIG_LOG_DEFAULT_LEVEL_DEBUG=y\nCONFIG_LOG_DEFAULT_LEVEL=5\n"
+open(p, "w").write(s)
+PY2
           idf.py bootloader
           ls -la build/bootloader/bootloader.bin
 
