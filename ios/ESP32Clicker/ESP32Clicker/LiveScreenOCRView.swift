@@ -126,6 +126,26 @@ final class LiveOCRSyncHub: ObservableObject {
         }
     }
 
+    func testAction(_ action: String) {
+        guard let body = try? JSONEncoder().encode(LiveTestRequest(action: action)) else { return }
+        manualSyncResult = "已发送测试指令，正在刷新扩展状态..."
+        LoopbackHTTPClient.request(method: "POST", path: "/test", body: body) { [weak self] resp in
+            guard let self = self else { return }
+            if resp != nil {
+                LoopbackHTTPClient.request(method: "GET") { stData in
+                    if let d = stData, let st = try? JSONDecoder().decode(LiveOCRStatus.self, from: d) {
+                        self.statusObj = st
+                        self.manualSyncResult = "测试已执行，请查看下方扩展状态与指令"
+                    } else {
+                        self.manualSyncResult = "测试请求已执行"
+                    }
+                }
+            } else {
+                self.manualSyncResult = "测试失败：扩展未在线（请先开启屏幕直播并等 3 秒）"
+            }
+        }
+    }
+
     func saveCurrentText() {
         let trimmed = config.keywordsText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return }
@@ -271,8 +291,15 @@ struct LiveScreenOCRView: View {
                     Text("扩展蓝牙：" + (hub.statusObj.bleDetail ?? (hub.statusObj.bleReady ? "已就绪" : "尚未连接")))
                         .font(.caption).foregroundColor(hub.statusObj.bleReady ? .green : .secondary)
 
-                    Text("最后下发给 ESP32 的指令：" + (hub.statusObj.lastSentCmd ?? "尚未下发"))
+                    Text("扩展当前关键词：" + (hub.statusObj.keywordsEffective?.replacingOccurrences(of: "\n", with: " / ") ?? "尚未同步"))
                         .font(.caption2).foregroundColor(.secondary)
+                    HStack(spacing: 8) {
+                        Button("重连鼠标") { hub.testAction("ble_reconnect") }.font(.caption2).buttonStyle(.bordered)
+                        Button("测试发PING") { hub.testAction("ping") }.font(.caption2).buttonStyle(.bordered)
+                        Button("测试点击屏幕中心") { hub.testAction("tap_center") }.font(.caption2).buttonStyle(.bordered)
+                    }
+                    Text("最后下发给 ESP32 的指令：" + (hub.statusObj.lastSentCmd ?? "尚未下发"))
+                        .font(.caption2).foregroundColor(hub.statusObj.lastSentCmd?.contains("已写入蓝牙") == true ? .blue : .secondary)
 
                     Text(hub.statusObj.lastHit).font(.subheadline)
                     Text(hub.statusObj.lastAction).font(.caption).foregroundColor(.blue)

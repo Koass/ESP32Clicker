@@ -44,10 +44,12 @@ final class LoopbackHTTPServer {
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "loopback.http.server")
     private let onConfigData: (Data) -> Void
+    private let onTestData: (Data) -> Void
     private let statusProvider: () -> Data
 
-    init(onConfigData: @escaping (Data) -> Void, statusProvider: @escaping () -> Data) {
+    init(onConfigData: @escaping (Data) -> Void, onTestData: @escaping (Data) -> Void, statusProvider: @escaping () -> Data) {
         self.onConfigData = onConfigData
+        self.onTestData = onTestData
         self.statusProvider = statusProvider
     }
 
@@ -99,11 +101,14 @@ final class LoopbackHTTPServer {
                 let bodyStart = headerRange.upperBound
                 if buf.count - bodyStart >= contentLength || isComplete {
                     let body = contentLength > 0 ? buf.subdata(in: bodyStart..<(bodyStart + min(contentLength, max(0, buf.count - bodyStart)))) : Data()
-                    if firstLine.hasPrefix("POST") {
+                    if firstLine.hasPrefix("POST") && firstLine.contains("/test") {
+                        self.onTestData(body)
+                        self.respond(conn, self.statusProvider())
+                    } else if firstLine.hasPrefix("POST") {
                         self.onConfigData(body)
-                        self.respond(conn, statusProvider())
+                        self.respond(conn, self.statusProvider())
                     } else {
-                        self.respond(conn, statusProvider())
+                        self.respond(conn, self.statusProvider())
                     }
                     return
                 }
@@ -134,7 +139,7 @@ final class LoopbackHTTPServer {
 // MARK: - 主 App 端回环客户端（用原始 TCP 发送 HTTP，不受 ATS 限制）
 
 enum LoopbackHTTPClient {
-    static func request(method: String, body: Data? = nil, completion: @escaping (Data?) -> Void) {
+    static func request(method: String, path: String? = nil, body: Data? = nil, completion: @escaping (Data?) -> Void) {
         let q = DispatchQueue(label: "loopback.http.client")
         let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host("127.0.0.1"), port: NWEndpoint.Port(rawValue: 18765)!)
         let conn = NWConnection(to: endpoint, using: .tcp)
@@ -158,7 +163,8 @@ enum LoopbackHTTPClient {
         conn.stateUpdateHandler = { state in
             switch state {
             case .ready:
-                var text = "\(method) /\(method == "POST" ? "config" : "status") HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+                let reqPath = path ?? (method == "POST" ? "/config" : "/status")
+                var text = "\(method) \(reqPath) HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
                 let payload = body ?? Data()
                 if method == "POST" {
                     text += "Content-Type: application/json\r\nContent-Length: \(payload.count)\r\n"
@@ -210,4 +216,8 @@ enum LoopbackHTTPClient {
             }
         }
     }
+}
+
+struct LiveTestRequest: Codable {
+    var action: String // "ping" | "tap_center" | "ble_reconnect"
 }
