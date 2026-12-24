@@ -10,7 +10,8 @@ on:
 
 jobs:
   build-ipa:
-    runs-on: macos-latest
+    runs-on: macos-15
+    timeout-minutes: 20
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
