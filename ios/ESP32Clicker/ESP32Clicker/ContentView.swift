@@ -1,5 +1,12 @@
 import SwiftUI
 
+struct PositionPreset: Identifiable, Codable {
+    let id: UUID
+    var name: String
+    var x: Double
+    var y: Double
+}
+
 struct ContentView: View {
     @EnvironmentObject var ble: BLEController
 
@@ -8,17 +15,129 @@ struct ContentView: View {
     @State private var repeatTimes: Int = 100
     @State private var delaySeconds: Double = 5
 
+    // 自定义点击位置
+    @State private var posX: String = "50"
+    @State private var posY: String = "50"
+    @State private var posSliderX: Double = 50.0
+    @State private var posSliderY: Double = 50.0
+    @State private var posIntervalMs: Double = 100
+    @State private var posInfinite: Bool = false
+    @State private var posTimes: Int = 10
+    @State private var relDxText: String = "0"
+    @State private var relDyText: String = "0"
+    @State private var presetName: String = ""
+    @State private var presets: [PositionPreset] = []
+
+    // 同步时间点击
+    @State private var targetHour: String = "20"
+    @State private var targetMin: String = "00"
+    @State private var targetSec: String = "00"
+    @State private var targetMsOffset: String = "0"
+    @State private var ifPassedTomorrow: Bool = true
+    @State private var syncIntervalMs: Double = 100
+    @State private var syncInfinite: Bool = false
+    @State private var syncTimes: Int = 20
+    @State private var syncUsePosition: Bool = true
+    @State private var resyncBeforeStart: Bool = true
+
+    private let presetsKey = "savedPositionPresetsV2"
+
+    private static let msClockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        return f
+    }()
+
+    private var xSliderBinding: Binding<Double> {
+        Binding(
+            get: { Double(posX) ?? posSliderX },
+            set: { posX = String(format: "%.1f", $0); posSliderX = $0 }
+        )
+    }
+
+    private var ySliderBinding: Binding<Double> {
+        Binding(
+            get: { Double(posY) ?? posSliderY },
+            set: { posY = String(format: "%.1f", $0); posSliderY = $0 }
+        )
+    }
+
     var body: some View {
         NavigationView {
             Form {
                 connectionSection
+                positionClickSection
+                timeSyncSection
                 manualControlSection
                 autoClickSection
                 logSection
             }
             .navigationTitle("蓝牙鼠标遥控器")
+            .onAppear { loadPresets() }
         }
         .navigationViewStyle(StackNavigationViewStyle())
+    }
+
+    // MARK: - 工具方法（非 View）
+
+    private func currentPosPercents() -> (Double, Double) {
+        let x = min(100.0, max(0.0, Double(posX) ?? posSliderX))
+        let y = min(100.0, max(0.0, Double(posY) ?? posSliderY))
+        return (x, y)
+    }
+
+    private func computeTargetEpochMs() -> Int64? {
+        guard let h = Int(targetHour), (0...23).contains(h),
+              let m = Int(targetMin), (0...59).contains(m),
+              let s = Int(targetSec), (0...59).contains(s) else { return nil }
+        let msOff = Int(targetMsOffset) ?? 0
+        var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+        comps.hour = h
+        comps.minute = m
+        comps.second = s
+        guard let baseDate = Calendar.current.date(from: comps) else { return nil }
+        var ts = baseDate.timeIntervalSince1970 + Double(msOff) / 1000.0
+        let nowTs = Date().timeIntervalSince1970
+        if ts * 1000 <= nowTs * 1000 - 50 {
+            if ifPassedTomorrow {
+                ts += 24 * 3600
+            } else {
+                return nil
+            }
+        }
+        return Int64((ts * 1000.0).rounded())
+    }
+
+    private func setTargetDateComponents(_ date: Date) {
+        let comps = Calendar.current.dateComponents([.hour, .minute, .second, .nanosecond], from: date)
+        targetHour = String(format: "%02d", comps.hour ?? 0)
+        targetMin = String(format: "%02d", comps.minute ?? 0)
+        targetSec = String(format: "%02d", comps.second ?? 0)
+        let ns = comps.nanosecond ?? 0
+        let ms = Int(round(Double(ns) / 1_000_000.0)) % 1000
+        targetMsOffset = String(ms)
+    }
+
+    private func savePresets() {
+        if let data = try? JSONEncoder().encode(presets) {
+            UserDefaults.standard.set(data, forKey: presetsKey)
+        }
+    }
+
+    private func loadPresets() {
+        if let data = UserDefaults.standard.data(forKey: presetsKey),
+           let decoded = try? JSONDecoder().decode([PositionPreset].self, from: data) {
+            presets = decoded
+        }
+    }
+
+    private func applyPreset(_ p: PositionPreset) {
+        let xs = String(format: "%.2f", p.x)
+        let ys = String(format: "%.2f", p.y)
+        posX = xs
+        posY = ys
+        posSliderX = p.x
+        posSliderY = p.y
     }
 
     // MARK: - 连接区域
@@ -70,35 +189,347 @@ struct ContentView: View {
                     }) {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(dev.name)
-                                    .foregroundColor(.primary)
+                                Text(dev.name).foregroundColor(.primary)
                                 if dev.isTargetName {
-                                    Text("目标鼠标设备")
-                                        .font(.caption)
-                                        .foregroundColor(.blue)
+                                    Text("目标鼠标设备").font(.caption).foregroundColor(.blue)
                                 }
                             }
                             Spacer()
-                            Text("\(dev.rssi) dBm")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
+                            Text("\(dev.rssi) dBm").font(.caption).foregroundColor(.secondary)
                         }
                     }
                 }
             }
         }
 
-        Section(header: Text("重要：iOS 鼠标配对状态")) {
+        Section(header: Text("重要：升级固件后必须重新配对一次")) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("鼠标点击功能需要 iOS 系统把 ESP32 识别为蓝牙鼠标：")
-                    .font(.footnote)
+                Text("1. 新固件新增了绝对坐标鼠标通道。请前往 iPhone「设置 → 蓝牙」，在 ESP32-Mouse 右侧点 ⓘ 选择「忽略此设备」，然后重新配对。")
+                Text("2. 被控 iPhone 还需打开「设置 → 辅助功能 → 触控 → 辅助触控」，屏幕才会显示圆形光标。")
                     .foregroundColor(.secondary)
-                Text("1. 前往 iPhone「设置 → 蓝牙」，找到 ESP32-Mouse 点击「配对」（只需第一次）。")
-                Text("2. 若被控端是本台 iPhone，还需打开「设置 → 辅助功能 → 触控 → 辅助触控」，屏幕才会显示圆形光标。")
+                Text("3. 坐标以屏幕宽高的百分比（0%~100%）表示：左上角是 (0%, 0%)，正中间是 (50%, 50%)，右下角是 (100%, 100%)。")
                     .foregroundColor(.secondary)
             }
             .font(.footnote)
         }
+    }
+
+    // MARK: - 自定义点击位置
+
+    @ViewBuilder
+    private var positionClickSection: some View {
+        Section(header: Text("自定义点击位置（绝对坐标）")) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("X 横坐标：").font(.subheadline)
+                    TextField("0~100", text: $posX)
+                        .keyboardType(.decimalPad)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 75)
+                    Text("%")
+                    Spacer()
+                    Text("Y 纵坐标：").font(.subheadline)
+                    TextField("0~100", text: $posY)
+                        .keyboardType(.decimalPad)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 75)
+                    Text("%")
+                }
+
+                HStack {
+                    Text("X 拖动").font(.caption).foregroundColor(.secondary)
+                    Slider(value: xSliderBinding, in: 0...100, step: 0.1)
+                }
+                HStack {
+                    Text("Y 拖动").font(.caption).foregroundColor(.secondary)
+                    Slider(value: ySliderBinding, in: 0...100, step: 0.1)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button("只移动光标到此") {
+                    let (x, y) = currentPosPercents()
+                    ble.moveAt(xPercent: x, yPercent: y)
+                }
+                .buttonStyle(.bordered)
+                .font(.footnote)
+
+                Button("在此位置单击") {
+                    let (x, y) = currentPosPercents()
+                    ble.tapAt(xPercent: x, yPercent: y)
+                }
+                .buttonStyle(.borderedProminent)
+                .font(.footnote)
+            }
+            .disabled(!ble.isChannelReady)
+
+            Divider()
+
+            VStack(alignment: .leading) {
+                Text("此位置连点间隔：\(Int(posIntervalMs)) ms").font(.subheadline)
+                Slider(value: $posIntervalMs, in: 30...1000, step: 10)
+            }
+            Toggle("无限循环直到手动停止", isOn: $posInfinite)
+            if !posInfinite {
+                Stepper("连点次数：\(posTimes) 次", value: $posTimes, in: 1...10000, step: 5)
+            }
+
+            HStack {
+                Button("在设定位置开始连点") {
+                    let (x, y) = currentPosPercents()
+                    ble.startPositionAutoClick(xPercent: x, yPercent: y,
+                                               intervalMs: Int(posIntervalMs),
+                                               times: posInfinite ? 0 : posTimes)
+                }
+                .buttonStyle(.borderedProminent)
+                Spacer()
+                Button("停止") { ble.stopAutoClick() }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+            }
+            .disabled(!ble.isChannelReady)
+
+            Text("提示：每次用绝对坐标点击都会把指针锁定在设定的 X/Y 比例上，不怕光标中途跑偏。")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+        }
+
+        Section(header: Text("坐标收藏预设（常用按钮位置）")) {
+            HStack {
+                TextField("备注名，如：购买按钮/同意弹窗", text: $presetName)
+                    .font(.subheadline)
+                Button("保存当前坐标") {
+                    let (x, y) = currentPosPercents()
+                    let name = presetName.isEmpty ? String(format: "点位 (%.1f%%,%.1f%%)", x, y) : presetName
+                    presets.append(PositionPreset(id: UUID(), name: name, x: x, y: y))
+                    presetName = ""
+                    savePresets()
+                }
+                .font(.footnote)
+            }
+
+            if presets.isEmpty {
+                Text("暂无收藏坐标").font(.caption).foregroundColor(.secondary)
+            } else {
+                ForEach(presets) { p in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(p.name).font(.subheadline)
+                            Text(String(format: "X %.2f%%，Y %.2f%%", p.x, p.y))
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Button("载入") { applyPreset(p) }
+                            .font(.caption)
+                            .buttonStyle(.bordered)
+                        Button("点此") {
+                            ble.tapAt(xPercent: p.x, yPercent: p.y)
+                        }
+                        .font(.caption)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!ble.isChannelReady)
+                        Button("删") {
+                            if let idx = presets.firstIndex(where: { $0.id == p.id }) {
+                                presets.remove(at: idx)
+                                savePresets()
+                            }
+                        }
+                        .font(.caption)
+                        .foregroundColor(.red)
+                    }
+                }
+            }
+        }
+
+        Section(header: Text("备用方案：相对位移后点击（兼容所有 iOS 版本）")) {
+            Text("若你的 iOS 版本对绝对坐标点击不响应，可先用方向键或目测计算相对位移（单位像素，向右/向下为正）：")
+                .font(.caption)
+                .foregroundColor(.secondary)
+            HStack {
+                Text("dx")
+                TextField("dx", text: $relDxText)
+                    .keyboardType(.numbersAndPunctuation)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 70)
+                Text("dy")
+                TextField("dy", text: $relDyText)
+                    .keyboardType(.numbersAndPunctuation)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 70)
+                Spacer()
+                Button("移动并点击") {
+                    let dx = Int(relDxText) ?? 0
+                    let dy = Int(relDyText) ?? 0
+                    ble.moveClick(dx: dx, dy: dy)
+                }
+                .buttonStyle(.bordered)
+            }
+            .disabled(!ble.isChannelReady)
+        }
+    }
+
+    // MARK: - 同步时间点击
+
+    @ViewBuilder
+    private var timeSyncSection: some View {
+        Section(header: Text("同步时间点击（对时后由 ESP32 微秒级准点执行）")) {
+            TimelineView(.periodic(from: Date(), by: 0.05)) { context in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("手机当前时间：").font(.subheadline)
+                        Text(formatTimeWithMs(context.date))
+                            .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                    }
+                    if ble.isScheduledWaiting && ble.scheduledTargetEpochMs > 0 {
+                        let targetSec = Double(ble.scheduledTargetEpochMs) / 1000.0
+                        let remain = targetSec - context.date.timeIntervalSince1970
+                        Text(remain > 0 ? String(format: "距离设定点击时刻还有：%.2f 秒", remain) : "正在触发点击...")
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                    }
+                }
+            }
+
+            HStack {
+                Circle()
+                    .fill(ble.clockSynced ? Color.green : Color.gray)
+                    .frame(width: 8, height: 8)
+                Text(ble.clockSyncStatus)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Spacer()
+                Button(ble.isSyncingClock ? "对时中..." : "立即对时") {
+                    ble.syncClockWithDevice()
+                }
+                .font(.caption)
+                .disabled(!ble.isChannelReady || ble.isSyncingClock)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("目标触发时间（24 小时制，毫秒可微调）：").font(.subheadline)
+                HStack(spacing: 6) {
+                    TextField("时", text: $targetHour)
+                        .keyboardType(.numberPad).multilineTextAlignment(.center)
+                        .textFieldStyle(.roundedBorder).frame(width: 52)
+                    Text(":")
+                    TextField("分", text: $targetMin)
+                        .keyboardType(.numberPad).multilineTextAlignment(.center)
+                        .textFieldStyle(.roundedBorder).frame(width: 52)
+                    Text(":")
+                    TextField("秒", text: $targetSec)
+                        .keyboardType(.numberPad).multilineTextAlignment(.center)
+                        .textFieldStyle(.roundedBorder).frame(width: 52)
+                    Text("+")
+                    TextField("毫秒", text: $targetMsOffset)
+                        .keyboardType(.numberPad).multilineTextAlignment(.center)
+                        .textFieldStyle(.roundedBorder).frame(width: 64)
+                    Text("ms").font(.caption).foregroundColor(.secondary)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        Button("现在 +10 秒") {
+                            setTargetDateComponents(Date().addingTimeInterval(10))
+                            ifPassedTomorrow = false
+                        }
+                        .font(.caption).buttonStyle(.bordered)
+
+                        Button("下一整分 00 秒") {
+                            let now = Date()
+                            let cal = Calendar.current
+                            let nextMin = cal.date(byAdding: .minute, value: 1, to: now)!
+                            let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: nextMin)
+                            let d = cal.date(from: comps) ?? nextMin
+                            setTargetDateComponents(d)
+                            targetMsOffset = "0"
+                            ifPassedTomorrow = true
+                        }
+                        .font(.caption).buttonStyle(.bordered)
+
+                        Button("今晚 20:00") {
+                            targetHour = "20"; targetMin = "00"; targetSec = "00"; targetMsOffset = "0"
+                            ifPassedTomorrow = true
+                        }
+                        .font(.caption).buttonStyle(.bordered)
+
+                        Button("今晚 21:00") {
+                            targetHour = "21"; targetMin = "00"; targetSec = "00"; targetMsOffset = "0"
+                            ifPassedTomorrow = true
+                        }
+                        .font(.caption).buttonStyle(.bordered)
+                    }
+                }
+            }
+
+            Toggle("若今天该时刻已过，自动顺延到明天", isOn: $ifPassedTomorrow)
+
+            Divider()
+
+            Toggle("在自定义坐标位置点击（开启后自动把光标移到上方 X/Y 坐标）", isOn: $syncUsePosition)
+            if syncUsePosition {
+                Text("将使用上方「自定义点击位置」中填写的 X = \(posX)%、Y = \(posY)% 作为点击坐标。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            VStack(alignment: .leading) {
+                Text("触发后的连点间隔：\(Int(syncIntervalMs)) ms").font(.subheadline)
+                Slider(value: $syncIntervalMs, in: 30...1000, step: 10)
+            }
+
+            Toggle("到点后无限连点直到手动停止", isOn: $syncInfinite)
+            if !syncInfinite {
+                Stepper("到点后点击次数：\(syncTimes) 次", value: $syncTimes, in: 1...10000, step: 5)
+            }
+
+            Toggle("下发前重新与手机精确对时（推荐，误差更小）", isOn: $resyncBeforeStart)
+
+            Button(action: {
+                if let targetMs = computeTargetEpochMs() {
+                    let (x, y) = currentPosPercents()
+                    ble.startTimeSyncedClick(
+                        targetEpochMs: targetMs,
+                        intervalMs: Int(syncIntervalMs),
+                        times: syncInfinite ? 0 : syncTimes,
+                        usePosition: syncUsePosition,
+                        xPercent: x, yPercent: y,
+                        resyncBefore: resyncBeforeStart
+                    )
+                } else {
+                    ble.sendTestPing()
+                }
+            }) {
+                HStack {
+                    Spacer()
+                    Text("设定同步时间点击").fontWeight(.semibold)
+                    Spacer()
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!ble.isChannelReady)
+
+            HStack {
+                Spacer()
+                Button("取消定时 / 停止点击") { ble.stopAutoClick() }
+                    .foregroundColor(.red)
+                    .font(.subheadline)
+                Spacer()
+            }
+
+            if computeTargetEpochMs() == nil {
+                Text("注意：目标时间已过或未填写完整（可开启上方「顺延到明天」）。")
+                    .font(.caption2)
+                    .foregroundColor(.red)
+            } else {
+                Text("设定后 ESP32 自己用微秒硬件时钟倒计时执行，你可以立刻切换到其他 App 或锁屏等待，到点自动点击！")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+
+    private func formatTimeWithMs(_ date: Date) -> String {
+        return ContentView.msClockFormatter.string(from: date)
     }
 
     // MARK: - 手动控制
@@ -107,37 +538,28 @@ struct ContentView: View {
     private var manualControlSection: some View {
         Section(header: Text("手动测试与光标微调")) {
             HStack(spacing: 12) {
-                Button("单击一次") {
-                    ble.tap()
-                }
-                .buttonStyle(.borderedProminent)
-
-                Button("通讯测试 PING") {
-                    ble.sendTestPing()
-                }
-                .buttonStyle(.bordered)
+                Button("单击一次") { ble.tap() }
+                    .buttonStyle(.borderedProminent)
+                Button("通讯测试 PING") { ble.sendTestPing() }
+                    .buttonStyle(.bordered)
             }
             .disabled(!ble.isChannelReady)
 
             VStack(spacing: 8) {
                 HStack {
                     Spacer()
-                    Button("↑ 上移") { ble.move(dx: 0, dy: -25) }
-                        .frame(minWidth: 72)
+                    Button("↑ 上移") { ble.move(dx: 0, dy: -25) }.frame(minWidth: 72)
                     Spacer()
                 }
                 HStack(spacing: 20) {
                     Spacer()
-                    Button("← 左") { ble.move(dx: -25, dy: 0) }
-                        .frame(minWidth: 64)
-                    Button("右 →") { ble.move(dx: 25, dy: 0) }
-                        .frame(minWidth: 64)
+                    Button("← 左") { ble.move(dx: -25, dy: 0) }.frame(minWidth: 64)
+                    Button("右 →") { ble.move(dx: 25, dy: 0) }.frame(minWidth: 64)
                     Spacer()
                 }
                 HStack {
                     Spacer()
-                    Button("↓ 下移") { ble.move(dx: 0, dy: 25) }
-                        .frame(minWidth: 72)
+                    Button("↓ 下移") { ble.move(dx: 0, dy: 25) }.frame(minWidth: 72)
                     Spacer()
                 }
             }
@@ -146,11 +568,11 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 自动连点
+    // MARK: - 普通连点
 
     @ViewBuilder
     private var autoClickSection: some View {
-        Section(header: Text("自动连点（指令下发后由 ESP32 独立执行）")) {
+        Section(header: Text("普通自动连点（当前光标位置）")) {
             VStack(alignment: .leading) {
                 Text("点击间隔：\(Int(intervalMs)) ms（约每秒 \(String(format: "%.1f", 1000.0 / intervalMs)) 次）")
                     .font(.subheadline)
@@ -207,13 +629,13 @@ struct ContentView: View {
                 }
                 .padding(.vertical, 4)
             }
-            .background(ble.isAutoClicking ? Color.red : Color.gray)
+            .background(ble.isAutoClicking || ble.isScheduledWaiting ? Color.red : Color.gray)
             .cornerRadius(8)
             .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
         }
 
         Section(header: Text("单台 iPhone 使用步骤")) {
-            Text("1. 本 App 连上 ESP32-Mouse 控制通道（上方绿灯）。\n2. 确认 iPhone 系统蓝牙也已配对 ESP32-Mouse，并开启了辅助触控光标。\n3. 用上面的方向微调把圆形光标对准要点的按钮。\n4. 点「延时 5 秒后开始」→ 立刻按 Home 条切到目标 App → 手指离开屏幕等光标自己点！")
+            Text("1. 本 App 连上 ESP32-Mouse 控制通道（上方绿灯）。\n2. 确认 iPhone 系统蓝牙已配对 ESP32-Mouse（升级固件后需忽略此设备重新配对一次），并开启了辅助触控。\n3. 使用上方「自定义点击位置」的「只移动光标到此」观察圆形光标是否落在目标按钮上，微调百分比。\n4. 点「在此位置单击」测试；或用「同步时间点击」设定到点自动抢点。")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
