@@ -131,6 +131,8 @@ struct ClickJob {
   uint16_t absY = 16384;
   bool dualMode = false;         // 双坐标交替模式
   bool onSecond = false;         // false 点第 1 坐标，true 点第 2 坐标
+  bool stageAOnly = false;       // 是否处于前置“只点 A”阶段（先点 A N 次再 AB 循环）
+  int32_t aOnlyLeft = 0;         // 前置阶段剩余点 A 次数
   uint16_t absX2 = 16384;        // 第 2 坐标 X (0~32767)
   uint16_t absY2 = 16384;        // 第 2 坐标 Y (0~32767)
   uint32_t intervalMs = 100;
@@ -250,6 +252,8 @@ void startJob(uint64_t delayUs, uint32_t intervalMs, int32_t times, bool useAbs,
   g_job.useAbsPos = useAbs;
   g_job.dualMode = false;
   g_job.onSecond = false;
+  g_job.stageAOnly = false;
+  g_job.aOnlyLeft = 0;
   g_job.moveEach = moveEach;
   g_job.needMove = false;
   g_job.absX = (ax > ABS_MAX) ? ABS_MAX : ax;
@@ -284,6 +288,23 @@ void startDualJob(uint64_t delayUs, uint32_t intervalMs, int32_t rounds, uint16_
   // 光标初始预定位到第 1 点（A）
   g_absCurX = (x1 > ABS_MAX) ? ABS_MAX : x1;
   g_absCurY = (y1 > ABS_MAX) ? ABS_MAX : y1;
+}
+
+void startABSeqJob(uint64_t delayUs, uint32_t intervalMs, int32_t aOnlyCount, int32_t abRounds, uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2) {
+  // 阶段 1：只点 A（useAbsPos=true, dualMode=false），阶段 2：切到 AB 交替
+  startJob(delayUs, intervalMs, (abRounds <= 0) ? 0 : (abRounds * 2), true, x1, y1, false);
+  g_job.absX2 = (x2 > ABS_MAX) ? ABS_MAX : x2;
+  g_job.absY2 = (y2 > ABS_MAX) ? ABS_MAX : y2;
+  g_job.stageAOnly = (aOnlyCount > 0);
+  g_job.aOnlyLeft = (aOnlyCount > 0) ? aOnlyCount : 0;
+  g_job.dualMode = false;   // 第一阶段始终点 A 坐标
+  g_job.onSecond = false;
+  g_job.moveEach = true;    // 间隔 >=90ms 时每次点 A 前重新锁定 A 点
+  if (!g_job.stageAOnly) {
+    // 若 aOnlyCount=0 不经过前置 A 阶段，直接按普通 AB 交替开始（第一下点 A）
+    g_job.dualMode = true;
+    g_job.onSecond = false;
+  }
 }
 
 // 简单安全的数值分割解析
@@ -328,6 +349,46 @@ void handleCommand(String cmd) {
     Serial.flush();
     delay(350); // 留出时间把 NUS 通知发给 App
     esp_restart(); // 重启后广播干净状态，NVS 已由协议栈清空
+  } else if (cmd.startsWith("ABSEQ ")) {
+    // ABSEQ <x1> <y1> <x2> <y2> <intervalMs> <aOnlyCount> <abRounds>
+    long ax1=0, ay1=0, ax2=0, ay2=0, intervalMs=200, aOnlyCount=3, abRounds=0;
+    if (sscanf(cmd.c_str(), "ABSEQ %ld %ld %ld %ld %ld %ld %ld", &ax1, &ay1, &ax2, &ay2, &intervalMs, &aOnlyCount, &abRounds) == 7) {
+      if (intervalMs < 80) intervalMs = 80;
+      uint16_t x1 = (uint16_t)constrain(ax1, 0L, (long)ABS_MAX);
+      uint16_t y1 = (uint16_t)constrain(ay1, 0L, (long)ABS_MAX);
+      uint16_t x2 = (uint16_t)constrain(ax2, 0L, (long)ABS_MAX);
+      uint16_t y2 = (uint16_t)constrain(ay2, 0L, (long)ABS_MAX);
+      startABSeqJob(0, (uint32_t)intervalMs, (int32_t)aOnlyCount, (int32_t)abRounds, x1, y1, x2, y2);
+      String ack = "OK ABSEQ aOnly=" + String(aOnlyCount) + " rounds=" + String(abRounds);
+      notifyText(ack);
+    } else {
+      notifyText("ERR usage: ABSEQ x1 y1 x2 y2 intervalMs aOnlyCount abRounds");
+    }
+  } else if (cmd.startsWith("ATABSEQ ")) {
+    // ATABSEQ <targetEpochMs> <intervalMs> <aOnlyCount> <abRounds> <x1> <y1> <x2> <y2>
+    if (n >= 9) {
+      int64_t targetMs = (int64_t)strtoll(tk[1].c_str(), nullptr, 10);
+      long intervalMs = atol(tk[2].c_str());
+      long aOnlyCount = atol(tk[3].c_str());
+      long abRounds = atol(tk[4].c_str());
+      if (!g_clockSynced) { notifyText("ERR clock not synced (send TIME first)"); return; }
+      int64_t nowMs = (int64_t)(epochNowUs() / 1000LL);
+      int64_t diffMs = targetMs - nowMs;
+      if (diffMs < -2000) { notifyText("ERR target time already passed"); return; }
+      if (diffMs < 0) diffMs = 0;
+      if (intervalMs < 80) intervalMs = 80;
+      uint16_t x1 = (uint16_t)constrain(atol(tk[5].c_str()), 0L, (long)ABS_MAX);
+      uint16_t y1 = (uint16_t)constrain(atol(tk[6].c_str()), 0L, (long)ABS_MAX);
+      uint16_t x2 = (uint16_t)constrain(atol(tk[7].c_str()), 0L, (long)ABS_MAX);
+      uint16_t y2 = (uint16_t)constrain(atol(tk[8].c_str()), 0L, (long)ABS_MAX);
+      startABSeqJob((uint64_t)diffMs * 1000ULL, (uint32_t)intervalMs, (int32_t)aOnlyCount, (int32_t)abRounds, x1, y1, x2, y2);
+      String ack = "OK ATABSEQ in ";
+      char dbuf[24]; snprintf(dbuf, sizeof(dbuf), "%lld", (long long)diffMs); ack += dbuf;
+      ack += "ms aOnly=" + String(aOnlyCount) + " rounds=" + String(abRounds);
+      notifyText(ack);
+    } else {
+      notifyText("ERR usage: ATABSEQ targetEpochMs intervalMs aOnlyCount abRounds x1 y1 x2 y2");
+    }
   } else if (cmd.startsWith("DUAL ")) {
     // DUAL <x1> <y1> <x2> <y2> <intervalMs> <rounds>  (rounds=1 即顺序点 A 再点 B 一次；rounds=0 无限)
     long ax1=0, ay1=0, ax2=0, ay2=0, intervalMs=200, rounds=1;
@@ -580,6 +641,34 @@ void updateClickJob() {
       if (g_job.useAbsPos) sendAbsReport(0x00, rx, ry);
       else sendRelReport(0x00, 0, 0, 0);
 
+      if (g_job.stageAOnly) {
+        // 前置“只点 A”阶段（剩余次数记在 aOnlyLeft，不动 AB 阶段的 remaining）
+        if (g_job.aOnlyLeft > 0) g_job.aOnlyLeft--;
+        uint64_t intervalUs = (uint64_t)g_job.intervalMs * 1000ULL;
+        g_job.nextPressUs += intervalUs;
+        if (g_job.aOnlyLeft > 0) {
+          // 继续只点 A
+          g_job.dualMode = false;
+          g_job.onSecond = false;
+          g_job.needMove = (g_job.intervalMs >= 90);
+        } else {
+          // 前置 A 点完 -> 紧接着点 B，随后 A↔B 交替（total 次数仍用 remaining 计数）
+          g_job.stageAOnly = false;
+          g_job.dualMode = true;
+          g_job.onSecond = true; // 下一次点 B
+          g_job.needMove = true;
+          if ((int64_t)(g_job.nextPressUs - nowUs) < 55000LL) {
+            g_job.nextPressUs = nowUs + 55000ULL;
+          }
+        }
+        if ((int64_t)(nowUs - g_job.nextPressUs) > 5000LL) {
+          g_job.nextPressUs = nowUs + 2000ULL;
+        }
+        g_job.phase = PH_WAIT_START;
+        g_job.nextActionUs = g_job.nextPressUs;
+        break;
+      }
+
       if (g_job.remaining > 0) {
         g_job.remaining--;
         if (g_job.remaining == 0) {
@@ -702,7 +791,7 @@ void setup() {
   delay(200);
   pinMode(BOOT_PIN, INPUT_PULLUP);
 
-  Serial.println("=== ESP32-C3 HID Clicker v2.2 启动 ===");
+  Serial.println("=== ESP32-C3 HID Clicker v2.3 启动 ===");
 
   NimBLEDevice::init(DEVICE_NAME);
   NimBLEDevice::setSecurityAuth(true, false, true);
@@ -734,7 +823,7 @@ void setup() {
   pAdv->start();
 
   Serial.println("广播已开启：设备名 ESP32-Mouse");
-  Serial.println("新功能指令：DUAL / ATDUAL / MOVEAT / TAPAT / AUTOAT / TIME / NOW / AT / CLEARBONDS");
+  Serial.println("新功能指令：ABSEQ / ATABSEQ / DUAL / ATDUAL / TAPAT / TIME / NOW / AT / CLEARBONDS");
 }
 
 void loop() {
