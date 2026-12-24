@@ -136,3 +136,22 @@ ESP32Clicker/
 - 解决方案（已在真机验证通过）：使用 ESP-IDF v5.3.2 显式配置 `CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y`（DIO / 80MHz）重新编译干净 bootloader，配合单一 `factory` 分区表（`factory` 位于 `0x10000`，大小 `2MB`），应用固件 `.ino.bin` 编译参数用 `esp32:esp32:esp32c3:CDCOnBoot=cdc`（USB CDC 开启，方便串口测试）。
 - 工作流 `.github/workflows/debug-bootloader.yml` 已改为直接生成上述干净可用的 4MB `bootloader`（artifact `bootloader-4mb-clean`）。合并后用 `esptool write-flash 0x0` 一次刷入即可。
 
+
+---
+
+## v2 新功能：自定义点击位置 + 同步时间点击
+
+### 1. 自定义点击位置
+- **绝对坐标模式（Report ID=2 绝对鼠标）**：以屏幕宽高百分比（0%~100%）表示目标点。支持「只移动光标到此」（方便观察圆形光标落点校准）、「在此位置单击」、`AUTOAT` 锁定坐标连点。
+- **坐标收藏预设**：App 内可将常用按钮的 X/Y 比例保存为命名预设，一键载入或直接点击。
+- **备用相对位移点击（`MOVECLICK dx dy`）**：兼容所有 iOS 版本，先用方向微调/目测位移量再移动点击。
+- ⚠️ **升级此固件后必须在 iPhone「设置 → 蓝牙」中对 `ESP32-Mouse` 选择「忽略此设备」后重新配对**，否则 iOS 会沿用旧 Report Map 缓存导致坐标点击不响应（iOS 实测部分版本绝对坐标仅支持应用内点击，系统手势仍建议用相对鼠标/手动触控）。
+
+### 2. 同步时间点击
+- **两段式精确对时（`TIME` + RTT 补偿）**：App 先测 BLE 链路往返延迟 RTT，按单程延迟（RTT/2）补偿后把 iPhone 标准 Unix 时间下发给 ESP32。ESP32 使用 64 位 `esp_timer_get_time()` 微秒单调时钟维持偏移（零漂移），`NOW` 指令可随时校验时钟残差。
+- **微秒级准点触发（`AT`）**：`AT <目标epochMs> <间隔ms> <次数> [x y]` 下发后由 ESP32 本地独立计时，App 退后台或锁屏不影响；每次按压时间戳按固定间隔步长累加，消除循环累积误差（实测定时 1500ms 触发误差约 1.5ms）。可附带绝对坐标让 ESP32 提前把光标就位到目标按钮上。
+- App 界面提供毫秒级实时时钟显示、目标时分秒/毫秒微调、整点/下一整分快捷预设、「下发前重新对时」开关以及实时倒计时提示。
+
+### 固件构建说明（v2）
+- `.github/workflows/build-firmware.yml` 编译 `.ino`（`CDCOnBoot=cdc`）后，不再使用 Arduino 预编译 bootloader/OTA 分区表，而是固定合并 `firmware/prebuilt/` 下已验证的 4MB 干净 bootloader（`0x0`）与 factory 单分区表（`0x8000`），应用位于 `0x10000`，生成 `esp32c3_clicker_merged_0x0.bin` 单文件合并镜像。
+
