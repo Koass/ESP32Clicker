@@ -32,6 +32,7 @@ jobs:
         run: |
           arduino-cli compile \
             --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \
+            --build-property build.partitions=no_ota \
             --output-dir build_out \
             --export-binaries \
             firmware/esp32c3_hid_clicker
