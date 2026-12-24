@@ -174,7 +174,10 @@
 				TargetAttributes = {
 					A10000030000000000000001 = {
 						CreatedOnToolsVersion = 15.0;
+										B20000030000000000000001 = {
+						CreatedOnToolsVersion = 16.4;
 					};
+				};
 					B20000030000000000000001 = {
 						CreatedOnToolsVersion = 16.4;
 					};
@@ -195,7 +198,8 @@
 			projectRoot = "";
 			targets = (
 				A10000030000000000000001 /* ESP32Clicker */,
-			);
+								B20000030000000000000001 /* ScreenOCRExtension */,
+				);
 		};
 /* End PBXProject section */
 
