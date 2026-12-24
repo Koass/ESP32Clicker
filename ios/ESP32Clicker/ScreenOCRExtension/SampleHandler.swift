@@ -325,13 +325,20 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 if !currentConfig.autoClick {
                     status.lastAction = "已命中文字，但自动点击开关为关（未下发指令）"
                 } else {
-                    let xRaw = Int((max(0, min(100, hit.x)) / 100.0 * 32767.0).rounded())
-                    let yRaw = Int((max(0, min(100, hit.y)) / 100.0 * 32767.0).rounded())
+                    let useFixed = currentConfig.effectiveClickFixedPos
+                    let targetXPct = useFixed ? currentConfig.effectiveFixedX : hit.x
+                    let targetYPct = useFixed ? currentConfig.effectiveFixedY : hit.y
+                    let xRaw = Int((max(0, min(100, targetXPct)) / 100.0 * 32767.0).rounded())
+                    let yRaw = Int((max(0, min(100, targetYPct)) / 100.0 * 32767.0).rounded())
                     let times = max(1, min(20, currentConfig.clickTimes))
                     let interval = max(50, min(1000, currentConfig.clickIntervalMs))
-                    forwardCommandToApp("TAPAT \(xRaw) \(yRaw) \(times) \(interval)", reason: "自动点击")
+                    forwardCommandToApp("TAPAT \(xRaw) \(yRaw) \(times) \(interval)", reason: useFixed ? "命中文字点指定位置" : "命中文字点文字位置")
                     lastAnyClickTime = nowTs
-                    status.lastAction = "已识别并交主 App 发送点击：(\(xRaw),\(yRaw)) x\(times)"
+                    if useFixed {
+                        status.lastAction = "命中关键词 -> 点击指定位置 (\(String(format: "%.1f", targetXPct))%, \(String(format: "%.1f", targetYPct))%) 已交主 App 发送"
+                    } else {
+                        status.lastAction = "已识别并交主 App 发送点击：(\(xRaw),\(yRaw)) x\(times)"
+                    }
                 }
                 return
             }

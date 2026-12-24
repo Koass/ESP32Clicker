@@ -18,6 +18,21 @@ struct LiveOCRConfig: Codable {
     var armRequestId: Int? = nil              // 每次点击「开启实时找字」生成新编号，扩展据此重新计时
     var burstBeforeLive: Bool? = nil          // 开启实时找字前是否先执行一轮首轮连点
     var initialBurstCmd: String? = nil        // 首轮连点指令字符串
+    var clickFixedPos: Bool? = nil            // true=识别到文字后点击指定坐标，false/nil=点击文字本身
+    var fixedXPercent: Double? = nil          // 指定位置 X% (0~100)
+    var fixedYPercent: Double? = nil          // 指定位置 Y% (0~100)
+
+    var effectiveClickFixedPos: Bool {
+        clickFixedPos ?? false
+    }
+
+    var effectiveFixedX: Double {
+        min(100.0, max(0.0, fixedXPercent ?? 50.0))
+    }
+
+    var effectiveFixedY: Double {
+        min(100.0, max(0.0, fixedYPercent ?? 50.0))
+    }
 
     var effectiveBlockKeywordsText: String {
         blockKeywordsText ?? "支付"

@@ -262,6 +262,29 @@ struct HomeMergedView: View {
                     TextEditor(text: $hub.config.keywordsText).frame(minHeight: 52, maxHeight: 72)
                     TextField("排除词（有则不点目标，默认：支付）", text: Binding(get: { hub.config.blockKeywordsText ?? "支付" }, set: { hub.config.blockKeywordsText = $0 }))
                         .font(.subheadline).textFieldStyle(.roundedBorder)
+                    VStack(spacing: 6) {
+                        Picker("命中后点击位置", selection: Binding(get: { hub.config.effectiveClickFixedPos }, set: { hub.config.clickFixedPos = $0 })) {
+                            Text("点文字本身").tag(false)
+                            Text("点指定位置").tag(true)
+                        }.pickerStyle(.segmented)
+
+                        if hub.config.effectiveClickFixedPos {
+                            HStack(spacing: 8) {
+                                Text("点 X").font(.caption)
+                                TextField("50", text: Binding(get: { String(format: "%.1f", hub.config.effectiveFixedX) }, set: { hub.config.fixedXPercent = min(100, max(0, Double($0) ?? 50)) }))
+                                    .keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 54)
+                                Text("% Y").font(.caption)
+                                TextField("50", text: Binding(get: { String(format: "%.1f", hub.config.effectiveFixedY) }, set: { hub.config.fixedYPercent = min(100, max(0, Double($0) ?? 50)) }))
+                                    .keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 54)
+                                Text("%").font(.caption)
+                                Spacer()
+                                Button("取坐标页点 A") {
+                                    hub.config.fixedXPercent = coordState.aPair.0
+                                    hub.config.fixedYPercent = coordState.aPair.1
+                                }.font(.caption2).buttonStyle(.bordered)
+                            }
+                        }
+                    }
                     Toggle("后台保活（切 App 后持续发蓝牙指令）", isOn: Binding(get: { hub.keepAliveEnabled }, set: { hub.setKeepAlive($0) })).font(.subheadline)
                     Toggle("实时自动点击（关闭则只识别）", isOn: Binding(get: { hub.config.autoClick }, set: { hub.config.autoClick = $0; hub.pushNow() })).font(.subheadline)
                     Picker("开启时机", selection: Binding(get: { hub.config.armMode ?? 0 }, set: { hub.config.armMode = $0 })) {
