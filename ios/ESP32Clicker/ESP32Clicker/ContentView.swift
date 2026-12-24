@@ -9,6 +9,9 @@ struct PositionPreset: Identifiable, Codable {
 
 struct ContentView: View {
     @EnvironmentObject var ble: BLEController
+    @StateObject private var ocrVM = OCRViewModel()
+    @State private var showImagePicker = false
+    @State private var ocrDelaySec: Int = 5
 
     @State private var intervalMs: Double = 100
     @State private var infiniteLoop: Bool = true
@@ -67,6 +70,8 @@ struct ContentView: View {
             Form {
                 connectionSection
                 positionClickSection
+                ocrInputSection
+                ocrResultSection
                 timeSyncSection
                 manualControlSection
                 autoClickSection
@@ -558,6 +563,185 @@ struct ContentView: View {
 
     private func formatTimeWithMs(_ date: Date) -> String {
         return ContentView.msClockFormatter.string(from: date)
+    }
+
+    // MARK: - OCR 文字识别点击
+
+    private func applyOCRToTimeSyncCoords() {
+        guard let item = ocrVM.selectedItem else { return }
+        let (x, y) = ocrVM.finalPercents(for: item)
+        posX = String(format: "%.2f", x)
+        posY = String(format: "%.2f", y)
+        posSliderX = x
+        posSliderY = y
+        syncUsePosition = true
+    }
+
+    @ViewBuilder
+    private var ocrInputSection: some View {
+        Section(header: Text("OCR 文字识别点击（识别屏幕上的字再点）")) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("1. 在目标 App 界面按「电源键 + 音量上键」截全屏图（不要裁剪）。")
+                Text("2. 截屏左下角缩略图 → 点「完成」→「拷贝并删除」可直接粘贴；或点「存储图像」存到相册后从相册选。")
+                Text("3. 识别出文字后点列表里的字，或输入关键词自动匹配，然后点击。")
+            }
+            .font(.caption)
+            .foregroundColor(.secondary)
+
+            HStack(spacing: 10) {
+                Button("粘贴剪贴板截图识别") {
+                    ocrVM.pasteFromClipboard()
+                }
+                .buttonStyle(.borderedProminent)
+                .font(.footnote)
+
+                Button("从相册选截图") {
+                    showImagePicker = true
+                }
+                .buttonStyle(.bordered)
+                .font(.footnote)
+            }
+            .sheet(isPresented: $showImagePicker) {
+                ImagePickerSheet(onPick: { img in
+                    ocrVM.recognize(image: img)
+                })
+            }
+
+            HStack {
+                if ocrVM.isProcessing {
+                    ProgressView()
+                        .padding(.trailing, 4)
+                }
+                Text(ocrVM.statusText)
+                    .font(.caption)
+                    .foregroundColor(ocrVM.isProcessing ? .blue : .secondary)
+            }
+
+            if let img = ocrVM.sourceImage {
+                HStack {
+                    Spacer()
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxHeight: 150)
+                        .cornerRadius(8)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.gray.opacity(0.4)))
+                    Spacer()
+                }
+            }
+
+            TextField("输入要找的文字关键词（如：领取、购买、确定、登录）", text: $ocrVM.keyword)
+                .font(.subheadline)
+                .textFieldStyle(.roundedBorder)
+
+            if !ble.isChannelReady {
+                Text("提示：当前可正常做 OCR 文字识别预览；如需点击屏幕，请先在上方连接 ESP32-Mouse 控制通道。")
+                    .font(.caption2)
+                    .foregroundColor(.orange)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var ocrResultSection: some View {
+        Section(header: Text("识别结果与点击操作")) {
+            if let selected = ocrVM.selectedItem {
+                let fp = ocrVM.finalPercents(for: selected)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("选中文字：「\(selected.text)」")
+                        .font(.subheadline)
+                        .fontWeight(.medium)
+                    Text(String(format: "文字位置：X %.2f%%，Y %.2f%%（微调后 X %.2f%%，Y %.2f%%）",
+                                selected.xPercent, selected.yPercent, fp.0, fp.1))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
+                HStack {
+                    Text("位置微调（%）：").font(.caption)
+                    Button("X-1") { ocrVM.fineOffsetX -= 1 }
+                        .font(.caption2).buttonStyle(.bordered)
+                    Button("X+1") { ocrVM.fineOffsetX += 1 }
+                        .font(.caption2).buttonStyle(.bordered)
+                    Button("Y-1") { ocrVM.fineOffsetY -= 1 }
+                        .font(.caption2).buttonStyle(.bordered)
+                    Button("Y+1") { ocrVM.fineOffsetY += 1 }
+                        .font(.caption2).buttonStyle(.bordered)
+                    Button("清零") { ocrVM.fineOffsetX = 0; ocrVM.fineOffsetY = 0 }
+                        .font(.caption2).buttonStyle(.bordered)
+                }
+
+                HStack(spacing: 8) {
+                    Button("移动光标到该文字") {
+                        let (x, y) = ocrVM.finalPercents(for: selected)
+                        ble.moveAt(xPercent: x, yPercent: y)
+                    }
+                    .buttonStyle(.bordered)
+                    .font(.footnote)
+
+                    Button("立即点击该文字") {
+                        let (x, y) = ocrVM.finalPercents(for: selected)
+                        ble.tapAt(xPercent: x, yPercent: y)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .font(.footnote)
+                }
+                .disabled(!ble.isChannelReady)
+
+                Divider()
+
+                Stepper("延时 \(ocrDelaySec) 秒后点击该文字", value: $ocrDelaySec, in: 1...120, step: 1)
+                Button("设定延时点击（点完去切目标 App）") {
+                    let (x, y) = ocrVM.finalPercents(for: selected)
+                    let targetMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded()) + Int64(ocrDelaySec * 1000)
+                    ble.startTimeSyncedClick(targetEpochMs: targetMs,
+                                             intervalMs: 200, times: 1,
+                                             usePosition: true,
+                                             xPercent: x, yPercent: y,
+                                             resyncBefore: false)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!ble.isChannelReady)
+
+                Button("把该文字坐标填入定时/坐标输入框") {
+                    applyOCRToTimeSyncCoords()
+                }
+                .font(.footnote)
+                Text("填入后可在上方「自定义点击位置」或「同步时间点击」里按固定时刻到点点击这段文字的位置。")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            } else {
+                Text(ocrVM.items.isEmpty ? "暂无识别结果，请先粘贴或选一张截图" : "没有包含该关键词的文字，可修改关键词或点右侧「清除筛选」")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                if !ocrVM.keyword.isEmpty {
+                    Button("清除关键词筛选") { ocrVM.keyword = "" }
+                        .font(.caption)
+                }
+            }
+
+            if !ocrVM.filteredItems.isEmpty {
+                Text("候选文字列表（\(ocrVM.filteredItems.count) 项，点击选中）：")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                ForEach(Array(ocrVM.filteredItems.prefix(80))) { item in
+                    Button(action: {
+                        ocrVM.selectedID = item.id
+                    }) {
+                        HStack {
+                            Text(item.text)
+                                .font(.subheadline)
+                                .foregroundColor((ocrVM.selectedItem?.id == item.id) ? Color.blue : Color.primary)
+                                .lineLimit(1)
+                            Spacer()
+                            Text(String(format: "%.1f%%, %.1f%%", item.xPercent, item.yPercent))
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - 手动控制
