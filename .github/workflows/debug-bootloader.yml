@@ -1,0 +1,43 @@
+name: Build Debug Bootloader
+on:
+  workflow_dispatch:
+
+jobs:
+  build-bl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: espressif/idf:v5.3.2
+    steps:
+      - name: Create minimal IDF project for bootloader
+        run: |
+          mkdir -p blproj/main
+          cd blproj
+          echo 'cmake_minimum_required(VERSION 3.16)' > CMakeLists.txt
+          echo 'include($ENV{IDF_PATH}/tools/cmake/project.cmake)' >> CMakeLists.txt
+          echo 'project(bl)' >> CMakeLists.txt
+          echo 'idf_component_register()' > main/CMakeLists.txt
+          echo '' > main/main.c
+          cat > sdkconfig.defaults <<'EOF'
+          CONFIG_IDF_TARGET="esp32c3"
+          CONFIG_BOOTLOADER_LOG_LEVEL_DEBUG=y
+          CONFIG_BOOTLOADER_LOG_LEVEL=5
+          CONFIG_LOG_DEFAULT_LEVEL_DEBUG=y
+          CONFIG_LOG_DEFAULT_LEVEL=5
+          CONFIG_ESPTOOLPY_FLASHFREQ_40M=y
+          CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+          EOF
+          sed -i 's/^          //' sdkconfig.defaults
+          idf.py set-target esp32c3
+          echo "CONFIG_BOOTLOADER_LOG_LEVEL_DEBUG=y" >> sdkconfig
+          echo "CONFIG_BOOTLOADER_LOG_LEVEL=5" >> sdkconfig
+          echo "CONFIG_LOG_DEFAULT_LEVEL_DEBUG=y" >> sdkconfig
+          echo "CONFIG_LOG_DEFAULT_LEVEL=5" >> sdkconfig
+          idf.py bootloader
+          ls -la build/bootloader/bootloader.bin
+
+      - name: Upload debug bootloader
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-bootloader
+          path: blproj/build/bootloader/bootloader.bin
+          if-no-files-found: error
