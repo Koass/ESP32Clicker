@@ -11,6 +11,7 @@
 		A10000060000000000000002 /* BLEController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000002 /* BLEController.swift */; };
 		A10000060000000000000003 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000003 /* ContentView.swift */; };
 		A10000060000000000000004 /* OCRClicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000006 /* OCRClicker.swift */; };
+		A10000060000000000000005 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000007 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -19,6 +20,7 @@
 		A10000020000000000000003 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		A10000020000000000000004 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A10000020000000000000006 /* OCRClicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OCRClicker.swift; sourceTree = "<group>"; };
+		A10000020000000000000007 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A10000020000000000000005 /* ESP32Clicker.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ESP32Clicker.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -49,6 +51,7 @@
 				A10000020000000000000003 /* ContentView.swift */,
 				A10000020000000000000006 /* OCRClicker.swift */,
 				A10000020000000000000004 /* Info.plist */,
+				A10000020000000000000007 /* Assets.xcassets */,
 			);
 			path = ESP32Clicker;
 			sourceTree = "<group>";
@@ -120,6 +123,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A10000060000000000000005 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -188,6 +192,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = ESP32Clicker/Info.plist;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -208,6 +213,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = ESP32Clicker/Info.plist;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
