@@ -245,6 +245,50 @@ final class BLEController: NSObject, ObservableObject {
         }
     }
 
+    /// 先单独点 A aOnlyCount 次，随后进入 A→B 交替循环 abRounds 轮（abRounds=0 表示 AB 阶段无限循环）
+    func startABSequence(x1Percent: Double, y1Percent: Double, x2Percent: Double, y2Percent: Double,
+                         intervalMs: Int, aOnlyCount: Int, abRounds: Int) {
+        let x1 = Self.percentToRaw(x1Percent)
+        let y1 = Self.percentToRaw(y1Percent)
+        let x2 = Self.percentToRaw(x2Percent)
+        let y2 = Self.percentToRaw(y2Percent)
+        isAutoClicking = true
+        send("ABSEQ \(x1) \(y1) \(x2) \(y2) \(max(80, intervalMs)) \(max(0, aOnlyCount)) \(max(0, abRounds))")
+    }
+
+    /// 到指定时刻准点启动「先 A 后 AB」流程（实际传入的 targetEpochMs 已由调用方扣除了提前量）
+    func startTimeSyncedABSequence(targetEpochMs: Int64, intervalMs: Int, aOnlyCount: Int, abRounds: Int,
+                                   x1Percent: Double, y1Percent: Double,
+                                   x2Percent: Double, y2Percent: Double,
+                                   resyncBefore: Bool) {
+        let interval = max(80, intervalMs)
+        let aCount = max(0, aOnlyCount)
+        let rCount = max(0, abRounds)
+        let x1 = Self.percentToRaw(x1Percent)
+        let y1 = Self.percentToRaw(y1Percent)
+        let x2 = Self.percentToRaw(x2Percent)
+        let y2 = Self.percentToRaw(y2Percent)
+
+        let dispatchCmd: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            self.pendingAtTargetEpochMs = targetEpochMs
+            self.send("ATABSEQ \(targetEpochMs) \(interval) \(aCount) \(rCount) \(x1) \(y1) \(x2) \(y2)")
+        }
+
+        if resyncBefore || !clockSynced {
+            self.appendLog("正在精确对时，对时后下发提前/定时指令...")
+            syncClockWithDevice { ok in
+                if ok {
+                    dispatchCmd()
+                } else {
+                    self.appendLog("对时失败，已取消定时下发")
+                }
+            }
+        } else {
+            dispatchCmd()
+        }
+    }
+
     func stopAutoClick() {
         isAutoClicking = false
         isScheduledWaiting = false
@@ -598,11 +642,11 @@ extension BLEController: CBPeripheralDelegate {
             }
             if clean.hasPrefix("OK TIME") || clean.hasPrefix("OK NOW") {
                 handleClockReply(clean)
-            } else if clean.hasPrefix("OK AT in ") || clean.hasPrefix("OK ATDUAL in ") {
+            } else if clean.hasPrefix("OK AT in ") || clean.hasPrefix("OK ATDUAL in ") || clean.hasPrefix("OK ATABSEQ in ") {
                 isScheduledWaiting = true
                 isAutoClicking = false
                 scheduledTargetEpochMs = pendingAtTargetEpochMs
-            } else if clean.hasPrefix("OK AUTO") || clean.hasPrefix("OK DELAY") || clean.hasPrefix("OK AUTOAT") || clean.hasPrefix("OK DUAL") || clean.hasPrefix("OK TAPAT") {
+            } else if clean.hasPrefix("OK AUTO") || clean.hasPrefix("OK DELAY") || clean.hasPrefix("OK AUTOAT") || clean.hasPrefix("OK DUAL") || clean.hasPrefix("OK ABSEQ") || clean.hasPrefix("OK TAPAT") {
                 if clean.hasPrefix("OK TAPAT") {
                     // TAPAT 多次模式时状态栏保持空闲提示即可，完成后 ESP32 会发 STATE IDLE
                 } else {

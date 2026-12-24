@@ -55,12 +55,19 @@ struct TimeHomeView: View {
     @State private var targetMin: String = "00"
     @State private var targetSec: String = "00"
     @State private var targetMs: String = "0"
+    @State private var earlyMsText: String = "0" // 提前量(ms)，正数提前触发，负数延后
+    @State private var aOnlyTimes: Int = 3       // 先单独点 A 的次数
     @State private var ifPassedTomorrow: Bool = true
-    @State private var mode: Int = 0 // 0=单坐标A 1=双坐标A+B 2=当前光标位置
+    @State private var mode: Int = 0             // 0=单A 1=A↔B 2=先A后AB 3=当前光标
     @State private var intervalMs: Double = 100
     @State private var infinite: Bool = false
     @State private var times: Int = 10
     @State private var showAlert = false
+
+    private var earlyMsClamped: Int64 {
+        let raw = Int64(earlyMsText) ?? 0
+        return min(60000, max(-5000, raw))
+    }
 
     private func computeTargetMs() -> Int64? {
         guard let h = Int(targetHour), (0...23).contains(h),
@@ -76,6 +83,11 @@ struct TimeHomeView: View {
             if ifPassedTomorrow { ts += 86400 } else { return nil }
         }
         return Int64((ts * 1000.0).rounded())
+    }
+
+    private func computeActualFireMs() -> Int64? {
+        guard let t = computeTargetMs() else { return nil }
+        return t - earlyMsClamped
     }
 
     private func setQuickTarget(_ date: Date) {
@@ -94,39 +106,45 @@ struct TimeHomeView: View {
             ble.startPositionAutoClick(xPercent: a.0, yPercent: a.1, intervalMs: Int(intervalMs), times: tCount)
         } else if mode == 1 {
             ble.startDualClick(x1Percent: a.0, y1Percent: a.1, x2Percent: b.0, y2Percent: b.1, intervalMs: Int(intervalMs), rounds: tCount)
+        } else if mode == 2 {
+            ble.startABSequence(x1Percent: a.0, y1Percent: a.1, x2Percent: b.0, y2Percent: b.1,
+                                intervalMs: Int(intervalMs), aOnlyCount: aOnlyTimes, abRounds: tCount)
         } else {
             ble.startAutoClick(intervalMs: Int(intervalMs), times: tCount)
         }
     }
 
     private func doStartScheduled() {
-        guard let target = computeTargetMs() else {
+        guard let actualMs = computeActualFireMs() else {
             showAlert = true
             return
         }
         let tCount = infinite ? 0 : times
         let a = coordState.aPair
         let b = coordState.bPair
+        // 传入固件的 actualMs 已扣除提前量，由 ESP32 在该实际时刻准点触发
         if mode == 0 {
-            ble.startTimeSyncedClick(targetEpochMs: target, intervalMs: Int(intervalMs), times: tCount, usePosition: true, xPercent: a.0, yPercent: a.1, resyncBefore: true)
+            ble.startTimeSyncedClick(targetEpochMs: actualMs, intervalMs: Int(intervalMs), times: tCount, usePosition: true, xPercent: a.0, yPercent: a.1, resyncBefore: true)
         } else if mode == 1 {
-            ble.startTimeSyncedDualClick(targetEpochMs: target, intervalMs: Int(intervalMs), rounds: tCount, x1Percent: a.0, y1Percent: a.1, x2Percent: b.0, y2Percent: b.1, resyncBefore: true)
+            ble.startTimeSyncedDualClick(targetEpochMs: actualMs, intervalMs: Int(intervalMs), rounds: tCount, x1Percent: a.0, y1Percent: a.1, x2Percent: b.0, y2Percent: b.1, resyncBefore: true)
+        } else if mode == 2 {
+            ble.startTimeSyncedABSequence(targetEpochMs: actualMs, intervalMs: Int(intervalMs), aOnlyCount: aOnlyTimes, abRounds: tCount, x1Percent: a.0, y1Percent: a.1, x2Percent: b.0, y2Percent: b.1, resyncBefore: true)
         } else {
-            ble.startTimeSyncedClick(targetEpochMs: target, intervalMs: Int(intervalMs), times: tCount, usePosition: false, xPercent: 0, yPercent: 0, resyncBefore: true)
+            ble.startTimeSyncedClick(targetEpochMs: actualMs, intervalMs: Int(intervalMs), times: tCount, usePosition: false, xPercent: 0, yPercent: 0, resyncBefore: true)
         }
     }
 
     var body: some View {
         NavigationView {
             Form {
-                Section(header: Text("当前时间 / 目标时刻")) {
+                Section(header: Text("当前时间 / 目标时刻（含提前点击量）")) {
                     TimelineView(.periodic(from: Date(), by: 0.05)) { ctx in
                         VStack(alignment: .leading, spacing: 2) {
                             Text("现在：" + ContentViewTimeText.format(ctx.date))
                                 .font(.system(size: 19, weight: .semibold, design: .monospaced))
                             if ble.isScheduledWaiting && ble.scheduledTargetEpochMs > 0 {
                                 let remain = Double(ble.scheduledTargetEpochMs) / 1000.0 - ctx.date.timeIntervalSince1970
-                                Text(remain > 0 ? String(format: "距触发还剩 %.2f 秒", remain) : "正在触发...")
+                                Text(remain > 0 ? String(format: "距实际触发还剩 %.2f 秒", remain) : "正在触发...")
                                     .font(.caption).foregroundColor(.orange)
                             }
                         }
@@ -152,7 +170,31 @@ struct TimeHomeView: View {
                                 targetMs = "0"; ifPassedTomorrow = true
                             }.buttonStyle(.bordered).font(.caption)
                             Button("20:00") { targetHour="20"; targetMin="00"; targetSec="00"; targetMs="0"; ifPassedTomorrow=true }.buttonStyle(.bordered).font(.caption)
-                            Button("21:00") { targetHour="21"; targetMin="00"; targetSec="00"; targetMs="0"; ifPassedTomorrow=true }.buttonStyle(.bordered).font(.caption)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("提前量：").font(.subheadline)
+                        TextField("0", text: $earlyMsText)
+                            .keyboardType(.numbersAndPunctuation)
+                            .multilineTextAlignment(.center)
+                            .textFieldStyle(.roundedBorder).frame(width: 62)
+                        Text("ms").font(.caption).foregroundColor(.secondary)
+                        Spacer()
+                        Button("0") { earlyMsText = "0" }.font(.caption2).buttonStyle(.bordered)
+                        Button("50") { earlyMsText = "50" }.font(.caption2).buttonStyle(.bordered)
+                        Button("100") { earlyMsText = "100" }.font(.caption2).buttonStyle(.bordered)
+                        Button("200") { earlyMsText = "200" }.font(.caption2).buttonStyle(.bordered)
+                    }
+                    HStack {
+                        Text(earlyMsClamped >= 0
+                             ? "提前 \(earlyMsClamped) ms 触发（正数提前，负数延后）"
+                             : "延后 \(-earlyMsClamped) ms 触发")
+                            .font(.caption2).foregroundColor(.secondary)
+                        Spacer()
+                        if let fireMs = computeActualFireMs() {
+                            Text("实际触发 " + ContentViewTimeText.format(Date(timeIntervalSince1970: Double(fireMs) / 1000.0)))
+                                .font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundColor(.blue)
                         }
                     }
                     Toggle("今天已过则顺延到明天", isOn: $ifPassedTomorrow).font(.subheadline)
@@ -160,28 +202,34 @@ struct TimeHomeView: View {
 
                 Section(header: Text("点击模式与参数")) {
                     Picker("模式", selection: $mode) {
-                        Text("单坐标").tag(0)
-                        Text("双坐标").tag(1)
-                        Text("当前光标").tag(2)
+                        Text("单A").tag(0)
+                        Text("A↔B").tag(1)
+                        Text("先A后AB").tag(2)
+                        Text("光标").tag(3)
                     }
                     .pickerStyle(.segmented)
 
                     if mode == 0 {
-                        Text(String(format: "目标点 A：X %.2f%%，Y %.2f%%", coordState.aPair.0, coordState.aPair.1)).font(.caption).foregroundColor(.secondary)
+                        Text(String(format: "只在点 A 位置连点：X %.1f%%，Y %.1f%%", coordState.aPair.0, coordState.aPair.1)).font(.caption).foregroundColor(.secondary)
                     } else if mode == 1 {
-                        Text(String(format: "交替：A(%.1f%%,%.1f%%) ↔ B(%.1f%%,%.1f%%)", coordState.aPair.0, coordState.aPair.1, coordState.bPair.0, coordState.bPair.1)).font(.caption).foregroundColor(.secondary)
+                        Text(String(format: "A↔B 交替：A(%.1f%%,%.1f%%) ↔ B(%.1f%%,%.1f%%)", coordState.aPair.0, coordState.aPair.1, coordState.bPair.0, coordState.bPair.1)).font(.caption).foregroundColor(.secondary)
+                    } else if mode == 2 {
+                        Text(String(format: "先只点 A 共 %d 次，随后接着点 B，再进入 A↔B 循环", aOnlyTimes)).font(.caption).foregroundColor(.secondary)
                     } else {
                         Text("在当前圆形光标停留处点击").font(.caption).foregroundColor(.secondary)
+                    }
+
+                    if mode == 2 {
+                        Stepper("先单独点 A：\(aOnlyTimes) 次", value: $aOnlyTimes, in: 1...500, step: 1).font(.subheadline)
                     }
 
                     HStack {
                         Text("间隔 \(Int(intervalMs))ms").font(.subheadline)
                         Slider(value: $intervalMs, in: 80...1000, step: 10)
                     }
-                    Toggle("无限循环直到手动停止", isOn: $infinite).font(.subheadline)
+                    Toggle(infiniteLabel, isOn: $infinite).font(.subheadline)
                     if !infinite {
-                        Stepper(mode == 1 ? "轮数 \(times) 轮（1轮=点A+B）" : "点击次数 \(times) 次", value: $times, in: 1...10000, step: 5)
-                            .font(.subheadline)
+                        Stepper(timesLabel, value: $times, in: 1...10000, step: 5).font(.subheadline)
                     }
                 }
 
@@ -192,10 +240,10 @@ struct TimeHomeView: View {
                         Spacer()
                         Button("对时") { ble.syncClockWithDevice() }.font(.caption).disabled(!ble.isChannelReady || ble.isSyncingClock)
                     }
-                    Button("立即开始") { doStartImmediate() }
+                    Button("立即开始（当前模式）") { doStartImmediate() }
                         .buttonStyle(.borderedProminent)
                         .disabled(!ble.isChannelReady)
-                    Button("到目标时刻准时执行") { doStartScheduled() }
+                    Button(earlyMsClamped != 0 ? "到目标时刻准时执行（按提前量触发）" : "到目标时刻准时执行") { doStartScheduled() }
                         .buttonStyle(.borderedProminent)
                         .disabled(!ble.isChannelReady)
 
@@ -233,6 +281,16 @@ struct TimeHomeView: View {
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())
+    }
+
+    private var infiniteLabel: String {
+        return mode == 2 ? "随后 AB 阶段无限轮循环" : "无限循环直到手动停止"
+    }
+
+    private var timesLabel: String {
+        if mode == 2 { return "随后 AB 轮数 \(times) 轮（1轮=A+B）" }
+        if mode == 1 { return "轮数 \(times) 轮（1轮=A+B）" }
+        return "点击次数 \(times) 次"
     }
 }
 
