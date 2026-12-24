@@ -309,7 +309,7 @@ final class BLEController: NSObject, ObservableObject {
                 if ok {
                     dispatchAT()
                 } else {
-                    appendLog("对时失败，已取消定时下发")
+                    self.appendLog("对时失败，已取消定时下发")
                 }
             }
         } else {
