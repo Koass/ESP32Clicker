@@ -136,14 +136,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
                     armedStartEpochMs = max(nowMs, tgt)
                 default: armedStartEpochMs = nowMs
                 }
-                let bc = (newConfig.effectiveBurstBeforeLive ? (newConfig.initialBurstCmd ?? "") : "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 burstHoldUntilEpochMs = nil
-                if bc.isEmpty { pendingBurstCmd = nil; burstExecuted = true }
-                else { pendingBurstCmd = bc; burstExecuted = false }
+                burstExecuted = !newConfig.effectivePreAEnabled
             }
             self.status.autoClickEffective = newConfig.autoClick
-            self.status.keywordsEffective = newConfig.keywordsText
+            self.status.keywordsEffective = (newConfig.triggerWordsText ?? "刷新") + " → " + (newConfig.targetWordsText ?? "立即支付")
             self.status.updatedAt = Date().timeIntervalSince1970
             if let encoded = try? JSONEncoder().encode(newConfig) {
                 UserDefaults.standard.set(encoded, forKey: "liveOCRConfigV1")
@@ -264,12 +261,19 @@ final class SampleHandler: RPBroadcastSampleHandler {
         status.lastRecognized = Array(items.map { $0.raw }.prefix(15))
         status.updatedAt = Date().timeIntervalSince1970
 
-        let triggerKw = currentConfig.effectiveTriggerKeyword
-        let actionLabel = currentConfig.effectiveActionLabel
-        let trigNorm = triggerKw.components(separatedBy: .whitespacesAndNewlines).joined()
-        let hasTrigger = items.contains { $0.norm.localizedCaseInsensitiveContains(trigNorm) }
+        let trigWords = currentConfig.triggerWordList
+        let targetWords = currentConfig.targetWordList
 
-        // 额外排除词（默认空）仅用于额外保护，默认由“刷新在不在”决定
+        // 找触发词列表里第一个出现在屏幕的词
+        var matchedTrig: String? = nil
+        for tw in trigWords {
+            let tn = tw.components(separatedBy: .whitespacesAndNewlines).joined()
+            if items.contains(where: { $0.norm.localizedCaseInsensitiveContains(tn) }) {
+                matchedTrig = tw
+                break
+            }
+        }
+
         var extraBlock: String? = nil
         for bw in currentConfig.blockKeywordList {
             let bwNorm = bw.components(separatedBy: .whitespacesAndNewlines).joined()
@@ -279,82 +283,118 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
-        // A. 定时开启未到点：只识别，不点击
+        // A. 开启时刻未到（定时/延时开始）
         let nowMs = nowTs * 1000.0
         if let armStart = armedStartEpochMs, nowMs < armStart {
-            status.lastHit = hasTrigger ? "当前有「\(triggerKw)」" : "当前无「\(triggerKw)」"
-            status.lastAction = String(format: "定时开启未到点：约 %.1f 秒后自动开始（当前只识别不点击）", (armStart - nowMs) / 1000.0)
+            status.lastHit = matchedTrig != nil ? "当前有触发词「\(matchedTrig!)」" : "当前无触发词"
+            status.lastAction = String(format: "定时未到：约 %.1f 秒后开始「先单A再实时找字」（只识别不点击）", (armStart - nowMs) / 1000.0)
             return
         }
 
+        // B. 先执行前置单 A（真正点完再进入实时找字）
         if !burstExecuted {
             burstExecuted = true
-            if let bc = pendingBurstCmd, !bc.isEmpty {
-                forwardCommandToApp(bc, reason: "前置单 A 连点")
-                lastAnyClickTime = nowTs
-                let durMs = max(0, min(120000, currentConfig.burstDurationMs ?? 0))
-                burstHoldUntilEpochMs = nowMs + durMs + 300.0
-                status.lastAction = "前置单 A 连点中，点完自动进入「刷新/立即支付」逻辑"
-                return
-            }
-        }
-
-        if let holdUntil = burstHoldUntilEpochMs, nowMs < holdUntil {
-            status.lastAction = String(format: "前置单 A 执行中，%.1f 秒后自动开始实时识别", (holdUntil - nowMs) / 1000.0)
+            let px = currentConfig.effectivePreAX
+            let py = currentConfig.effectivePreAY
+            let iv = currentConfig.effectivePreAIntervalMs
+            let cnt = currentConfig.effectivePreACount
+            let xRaw = Int((min(100, max(0, px)) / 100.0 * 32767.0).rounded())
+            let yRaw = Int((min(100, max(0, py)) / 100.0 * 32767.0).rounded())
+            let cmd = "AUTOAT \(xRaw) \(yRaw) \(iv) \(cnt)"
+            forwardCommandToApp(cmd, reason: "前置单 A 连点")
+            lastAnyClickTime = nowTs
+            let durMs = Double(cnt * iv)
+            burstHoldUntilEpochMs = nowMs + durMs + 350.0 // 等前置单 A 全部点完再实时点击
+            status.lastAction = "第一步：先点单 A (\(xRaw),\(yRaw)) 共 \(cnt) 次，点完自动进入实时找字"
             return
         }
 
-        // B. 全局两次点击最小间隔（默认 0 秒不限制）
-        if currentConfig.autoClick {
-            let minGap = currentConfig.effectiveGlobalClickGapSec
-            if minGap > 0 && nowTs - lastAnyClickTime < minGap {
-                let remain = max(0.05, minGap - (nowTs - lastAnyClickTime))
-                status.lastAction = String(format: "点击间隔中（还需 %.2f 秒）", remain)
-                return
-            }
+        // C. 前置单 A 还在执行：只识别不点实时词，绝不打断单 A
+        if let holdUntil = burstHoldUntilEpochMs, nowMs < holdUntil {
+            status.lastAction = String(format: "前置单 A 执行中，约 %.1f 秒后自动进入实时找字", (holdUntil - nowMs) / 1000.0)
+            return
         }
 
-        // C. 核心双态逻辑：有「刷新」不点「立即支付」；「刷新」没了点「立即支付」
-        if hasTrigger {
-            let tx = currentConfig.effectiveTriggerX
-            let ty = currentConfig.effectiveTriggerY
-            status.lastHit = "屏幕有「\(triggerKw)」（默认刷新坐标 \(String(format: "%.0f", tx))%, \(String(format: "%.0f", ty))%）"
-            if !currentConfig.autoClick {
-                status.lastAction = "只识别模式：有「\(triggerKw)」，不点「\(actionLabel)」"
-            } else if !currentConfig.effectiveTapTriggerOnRefresh {
-                status.lastAction = "有「\(triggerKw)」：按设置暂不点击，等「刷新」消失再点「\(actionLabel)」"
-            } else if let eb = extraBlock {
-                status.lastAction = "排除词「\(eb)」命中，本次不点"
+        // 以下进入实时找字阶段（先 A 已完成）
+        if !currentConfig.autoClick {
+            status.lastHit = matchedTrig != nil ? "屏幕有触发词「\(matchedTrig!)」" : "无触发词"
+            status.lastAction = "实时找字：当前为只识别测试模式（未下发点击）"
+            return
+        }
+
+        // 两次点击最小间隔（默认 0 秒不限制）
+        let minGap = currentConfig.effectiveGlobalClickGapSec
+        if minGap > 0 && nowTs - lastAnyClickTime < minGap {
+            let remain = max(0.05, minGap - (nowTs - lastAnyClickTime))
+            status.lastAction = String(format: "点击间隔中（还需 %.2f 秒）", remain)
+            return
+        }
+
+        // 分支 1：有触发词（有刷新）→ 不点目标词
+        if let mt = matchedTrig {
+            status.lastHit = "有触发词「\(mt)」（不点目标词）"
+            if !currentConfig.effectiveTapTriggerOnRefresh {
+                status.lastAction = "有触发词「\(mt)」→ 按设置只等待不点，等它消失"
             } else {
+                let tx = currentConfig.effectiveTriggerX
+                let ty = currentConfig.effectiveTriggerY
                 let xRaw = Int((min(100, max(0, tx)) / 100.0 * 32767.0).rounded())
                 let yRaw = Int((min(100, max(0, ty)) / 100.0 * 32767.0).rounded())
                 let times = max(1, min(20, currentConfig.clickTimes))
                 let interval = max(50, min(2000, currentConfig.clickIntervalMs))
-                forwardCommandToApp("TAPAT \(xRaw) \(yRaw) \(times) \(interval)", reason: "点刷新")
+                forwardCommandToApp("TAPAT \(xRaw) \(yRaw) \(times) \(interval)", reason: "点触发位置")
                 lastAnyClickTime = nowTs
-                status.lastAction = "有「\(triggerKw)」→ 已点刷新位置 (\(xRaw),\(yRaw)) x\(times)，暂不点「\(actionLabel)」"
+                status.lastAction = "有触发词 → 点触发坐标 (\(xRaw),\(yRaw)) x\(times)，不点目标"
             }
             return
         }
 
-        // 刷新没了 -> 点「立即支付」默认坐标 (85, 92)
-        status.lastHit = "屏幕已无「\(triggerKw)」（刷新没了）"
-        if !currentConfig.autoClick {
-            status.lastAction = "只识别模式：刷新没了（未点「\(actionLabel)」）"
-            return
-        }
+        // 分支 2：触发词全没了（刷新没了）→ 识别目标词列表中的任意一个目标词
         if let eb = extraBlock {
+            status.lastHit = "无触发词，但含排除词「\(eb)」"
             status.lastAction = "排除词「\(eb)」命中，本次不点"
             return
         }
+
+        if targetWords.isEmpty {
+            // 用户清空目标词框：触发词没了就直接点目标坐标
+            clickTargetPosition(currentConfig)
+            return
+        }
+
+        var matchedTarget: String? = nil
+        for gw in targetWords {
+            let gn = gw.components(separatedBy: .whitespacesAndNewlines).joined()
+            if items.contains(where: { $0.norm.localizedCaseInsensitiveContains(gn) }) {
+                matchedTarget = gw
+                break
+            }
+        }
+
+        if let gt = matchedTarget {
+            clickTargetPosition(currentConfig, matchedWord: gt)
+        } else {
+            status.lastHit = "触发词已消失（当前未识别到目标词）"
+            status.lastAction = "正在等待识别目标词（" + targetWords.joined(separator: " / ") + "）"
+        }
+    }
+
+    private func clickTargetPosition(_ currentConfig: LiveOCRConfig, matchedWord: String? = nil) {
         let ax = currentConfig.effectiveActionX
         let ay = currentConfig.effectiveActionY
         let xRaw = Int((min(100, max(0, ax)) / 100.0 * 32767.0).rounded())
         let yRaw = Int((min(100, max(0, ay)) / 100.0 * 32767.0).rounded())
         let times = max(1, min(20, currentConfig.clickTimes))
         let interval = max(50, min(2000, currentConfig.clickIntervalMs))
-        forwardCommandToApp("TAPAT \(xRaw) \(yRaw) \(times) \(interval)", reason: "点立即支付")
-        lastAnyClickTime = nowTs
-        status.lastAction = "刷新没了 → 已点「\(actionLabel)」(\(xRaw),\(yRaw)) x\(times)"
+        forwardCommandToApp("TAPAT \(xRaw) \(yRaw) \(times) \(interval)", reason: "点目标位置")
+        lastAnyClickTime = nowTsSafe()
+        if let mw = matchedWord {
+            status.lastHit = "刷新没了，识别到目标词「\(mw)」"
+        } else {
+            status.lastHit = "触发词已消失（直接点目标）"
+        }
+        status.lastAction = "已点目标坐标 (\(xRaw),\(yRaw)) x\(times)"
     }
+
+    private func nowTsSafe() -> TimeInterval { Date().timeIntervalSince1970 }
 }

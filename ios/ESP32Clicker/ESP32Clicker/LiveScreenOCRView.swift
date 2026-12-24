@@ -28,16 +28,15 @@ struct SavedTextItem: Identifiable, Codable {
 final class LiveOCRSyncHub: ObservableObject {
     static let shared = LiveOCRSyncHub()
 
-    @Published var config: LiveOCRConfig {
-        didSet { persistConfig() }
-    }
+    @Published var config: LiveOCRConfig
     @Published var rules: [OCRRuleItem] = [] {
         didSet {
             config.rules = rules
             config.keywordsText = rules.map { $0.keyword }.joined(separator: "\n")
         }
     }
-    @Published var savedItems: [SavedTextItem] = []
+    @Published var savedItems: [SavedTextItem] = [] // legacy 保留字段不用于新 UI
+    @Published var savedWords: [SavedWordPair] = []
     @Published var statusObj = LiveOCRStatus()
     @Published var bridgeOnline: Bool = false
     @Published var syncNote: String = "开启实时屏幕直播后，配置会自动同步给后台扩展"
@@ -56,129 +55,58 @@ final class LiveOCRSyncHub: ObservableObject {
     private var busy = false
     private var pushingManual = false
 
+    private let paramsOnlyKey = "clickParamsOnlySeparateV1"
+    private let wordsLastKey = "wordsPairCurrentSeparateV1"
+    private let wordsListKey = "wordsPairListSeparateV1"
+
     private init() {
-        if let data = UserDefaults.standard.data(forKey: cfgKey),
-           let saved = try? JSONDecoder().decode(LiveOCRConfig.self, from: data) {
-            self.config = saved
-            // 首次运行若排除词为空则默认填上“支付”
-            if self.config.blockKeywordsText == nil {
-                self.config.blockKeywordsText = "支付"
-            }
+        self.config = LiveOCRConfig()
+        // 1) 只加载点击参数（不含任何触发词/目标词）
+        if let pdata = UserDefaults.standard.data(forKey: paramsOnlyKey),
+           let p = try? JSONDecoder().decode(ClickParamsOnly.self, from: pdata) {
+            config.preAX = p.preAX; config.preAY = p.preAY
+            config.preAIntervalMs = p.preAIntervalMs; config.preACount = p.preACount
+            config.triggerX = p.triggerX; config.triggerY = p.triggerY
+            config.actionX = p.actionX; config.actionY = p.actionY
+            config.globalClickGapSec = p.globalClickGapSec; config.intervalSec = p.intervalSec
+            config.clickIntervalMs = p.clickIntervalMs; config.clickTimes = p.clickTimes
+            config.tapTriggerOnRefresh = p.tapTrigger
         } else {
-            var c = LiveOCRConfig()
-            c.blockKeywordsText = "支付"
-            self.config = c
-        }
-        keepAliveEnabled = UserDefaults.standard.object(forKey: "liveOCRKeepAliveEnabled") as? Bool ?? true
-        if let existing = self.config.rules, !existing.isEmpty {
-            self.rules = existing
-        } else if !self.config.keywordList.isEmpty && self.config.keywordList != ["领取", "立即购买", "确定"] {
-            self.rules = self.config.keywordList.map { OCRRuleItem(keyword: $0, x: self.config.effectiveFixedX, y: self.config.effectiveFixedY) }
-        } else {
-            self.rules = [OCRRuleItem(keyword: "立即预订", x: 50, y: 50), OCRRuleItem(keyword: "确定", x: 90, y: 96)]
-        }
-        let flagKey = "appliedDefaults20261225B"
-        if !UserDefaults.standard.bool(forKey: flagKey) {
-            UserDefaults.standard.set(true, forKey: flagKey)
-            config.cooldownSec = 0            // 同词冷却默认 0
-            config.globalClickGapSec = 0      // 两次点击间隔默认 0 秒
-            config.intervalSec = 0.5          // 抓屏识别间隔默认 0.5 秒
-            config.clickIntervalMs = 200      // 每次命中单下间隔默认 200ms
-            config.clickTimes = 2             // 每次命中默认连点 2 下
-            config.blockKeywordsText = ""     // 排除词默认空，避免误拦“立即支付”
-            config.triggerKeyword = "刷新"
-            config.actionLabel = "立即支付"
+            // 首次使用按用户指定默认参数初始化
+            config.preAX = 85; config.preAY = 92
+            config.preAIntervalMs = 120; config.preACount = 5
             config.triggerX = 50; config.triggerY = 50
             config.actionX = 85; config.actionY = 92
+            config.globalClickGapSec = 0; config.intervalSec = 0.5
+            config.clickIntervalMs = 200; config.clickTimes = 2
+            config.cooldownSec = 0
             config.tapTriggerOnRefresh = true
-            config.burstBeforeLive = false
-            config.armMode = 0
         }
-        persistConfig()
-        loadItems()
+        config.cooldownSec = 0 // 同词冷却始终 0（同词不冷却）
+        config.preAEnabled = true
+        config.burstBeforeLive = false
+        config.blockKeywordsText = ""
+
+        // 2) 只加载触发词与目标词文字
+        config.triggerWordsText = "刷新"
+        config.targetWordsText = "立即支付"
+        if let wdata = UserDefaults.standard.data(forKey: wordsLastKey),
+           let w = try? JSONDecoder().decode(SavedWordPair.self, from: wdata) {
+            config.triggerWordsText = w.triggers
+            config.targetWordsText = w.targets
+        }
+        if let ldata = UserDefaults.standard.data(forKey: wordsListKey),
+           let arr = try? JSONDecoder().decode([SavedWordPair].self, from: ldata) {
+            savedWords = arr
+        }
+        keepAliveEnabled = UserDefaults.standard.object(forKey: "liveOCRKeepAliveEnabled") as? Bool ?? true
+
         timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             self?.tick()
         }
         if let t = timer {
             RunLoop.main.add(t, forMode: .common)
         }
-    }
-
-    func attachBLE(_ ble: BLEController) {
-        bleRef = ble
-        if cmdServer == nil {
-            let srv = LoopbackCommandServer { [weak self] cmd in
-                DispatchQueue.main.async {
-                    self?.bleRef?.send(cmd)
-                }
-            }
-            srv.start()
-            cmdServer = srv
-        }
-        if !observerAdded {
-            observerAdded = true
-            NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
-                guard let info = note.userInfo,
-                      let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
-                      let type = AVAudioSession.InterruptionType(rawValue: typeVal),
-                      type == .ended else { return }
-                if self?.keepAliveEnabled == true { self?.startKeepAlive() }
-            }
-        }
-        if keepAliveEnabled { startKeepAlive() }
-    }
-
-    func setKeepAlive(_ enabled: Bool) {
-        keepAliveEnabled = enabled
-        UserDefaults.standard.set(enabled, forKey: "liveOCRKeepAliveEnabled")
-        if enabled { startKeepAlive() } else { stopKeepAlive() }
-    }
-
-    private func silentWavURL() -> URL? {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("live_keepalive_silence.wav")
-        if FileManager.default.fileExists(atPath: url.path) { return url }
-        let sampleRate: UInt32 = 8000
-        let seconds = 1
-        let numSamples = Int(sampleRate) * seconds
-        let dataSize = UInt32(numSamples * 2)
-        var data = Data()
-        func u32(_ v: UInt32) { var x = v.littleEndian; data.append(Data(bytes: &x, count: 4)) }
-        func u16(_ v: UInt16) { var x = v.littleEndian; data.append(Data(bytes: &x, count: 2)) }
-        data.append(Data("RIFF".utf8)); u32(36 + dataSize)
-        data.append(Data("WAVE".utf8))
-        data.append(Data("fmt ".utf8)); u32(16); u16(1); u16(1)
-        u32(sampleRate); u32(sampleRate * 2); u16(2); u16(16)
-        data.append(Data("data".utf8)); u32(dataSize)
-        var tinyPCM = [UInt8](repeating: 0, count: Int(dataSize))
-        for i in stride(from: 0, to: tinyPCM.count, by: 2) { tinyPCM[i] = 2 }
-        data.append(contentsOf: tinyPCM)
-        do {
-            try data.write(to: url, options: .atomic)
-            return url
-        } catch {
-            return nil
-        }
-    }
-
-    private func startKeepAlive() {
-        guard let url = silentWavURL() else { return }
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, options: [.mixWithOthers])
-        try? session.setActive(true)
-        if audioPlayer == nil {
-            audioPlayer = try? AVAudioPlayer(contentsOf: url)
-            audioPlayer?.numberOfLoops = -1
-            audioPlayer?.volume = 0.05
-        }
-        if audioPlayer?.isPlaying != true {
-            audioPlayer?.play()
-        }
-    }
-
-    private func stopKeepAlive() {
-        audioPlayer?.stop()
-        audioPlayer = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     private func persistConfig() {
@@ -308,6 +236,52 @@ final class LiveOCRSyncHub: ObservableObject {
 
     func removeRule(id: UUID) {
         rules.removeAll { $0.id == id }
+    }
+
+    // 保存参数：只保存数值/开关类点击参数，绝不碰触发词和目标词文字
+    func saveClickParamsOnly() {
+        let p = ClickParamsOnly(
+            preAX: config.effectivePreAX, preAY: config.effectivePreAY,
+            preAIntervalMs: config.effectivePreAIntervalMs, preACount: config.effectivePreACount,
+            triggerX: config.effectiveTriggerX, triggerY: config.effectiveTriggerY,
+            actionX: config.effectiveActionX, actionY: config.effectiveActionY,
+            globalClickGapSec: config.globalClickGapSec ?? 0, intervalSec: config.intervalSec,
+            clickIntervalMs: config.clickIntervalMs, clickTimes: config.clickTimes,
+            tapTrigger: config.effectiveTapTriggerOnRefresh
+        )
+        if let data = try? JSONEncoder().encode(p) {
+            UserDefaults.standard.set(data, forKey: paramsOnlyKey)
+        }
+        pushNow()
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        paramSavedNote = "点击参数已保存(" + f.string(from: Date()) + ")"
+    }
+
+    // 保存文字：只保存触发词与目标词文字组合，绝不改点击参数存档
+    func saveWordsOnly(triggers: String, targets: String) {
+        let t = triggers.trimmingCharacters(in: .whitespacesAndNewlines)
+        let g = targets.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pair = SavedWordPair(triggers: t, targets: g)
+        savedWords.insert(pair, at: 0)
+        if savedWords.count > 30 { savedWords.removeLast() }
+        if let ldata = try? JSONEncoder().encode(savedWords) {
+            UserDefaults.standard.set(ldata, forKey: wordsListKey)
+        }
+        if let lastData = try? JSONEncoder().encode(pair) {
+            UserDefaults.standard.set(lastData, forKey: wordsLastKey)
+        }
+        config.triggerWordsText = t
+        config.targetWordsText = g
+        pushNow()
+        textSavedNote = "触发词/目标词已保存(共" + String(savedWords.count) + "组)"
+    }
+
+    func deleteWordPair(_ pair: SavedWordPair) {
+        savedWords.removeAll { $0.id == pair.id }
+        if let ldata = try? JSONEncoder().encode(savedWords) {
+            UserDefaults.standard.set(ldata, forKey: wordsListKey)
+        }
     }
 
     func saveParamsOnly() {

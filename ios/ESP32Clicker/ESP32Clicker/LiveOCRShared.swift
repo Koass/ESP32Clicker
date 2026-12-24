@@ -58,6 +58,13 @@ struct LiveOCRConfig: Codable {
     var actionX: Double? = nil                // 立即支付坐标 X%（默认 85）
     var actionY: Double? = nil                // 立即支付坐标 Y%（默认 92）
     var tapTriggerOnRefresh: Bool? = nil      // 有刷新时是否点刷新坐标（默认 true，不勾则只等待）
+    var triggerWordsText: String? = nil
+    var targetWordsText: String? = nil
+    var preAEnabled: Bool? = nil
+    var preAX: Double? = nil
+    var preAY: Double? = nil
+    var preAIntervalMs: Int? = nil
+    var preACount: Int? = nil
 
     var effectiveClickFixedPos: Bool {
         clickFixedPos ?? true // 默认使用规则右侧坐标点击，可切换为点文字本身
@@ -77,6 +84,22 @@ struct LiveOCRConfig: Codable {
     var effectiveFixedY: Double {
         min(100.0, max(0.0, fixedYPercent ?? 50.0))
     }
+
+    var triggerWordList: [String] {
+        let t = (triggerWordsText ?? "刷新")
+        return t.components(separatedBy: CharacterSet(charactersIn: ",，、\n\r;； ")).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    var targetWordList: [String] {
+        let t = (targetWordsText ?? "立即支付")
+        return t.components(separatedBy: CharacterSet(charactersIn: ",，、\n\r;； ")).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    var effectivePreAEnabled: Bool { preAEnabled ?? true }
+    var effectivePreAX: Double { min(100.0, max(0.0, preAX ?? 85.0)) }
+    var effectivePreAY: Double { min(100.0, max(0.0, preAY ?? 92.0)) }
+    var effectivePreAIntervalMs: Int { max(30, min(2000, preAIntervalMs ?? 120)) }
+    var effectivePreACount: Int { max(1, min(500, preACount ?? 5)) }
 
     var effectiveBlockKeywordsText: String {
         blockKeywordsText ?? "" // 默认不排除词，避免“支付”挡住“立即支付”
@@ -413,5 +436,35 @@ final class LoopbackCommandServer {
         var all = Data(head.utf8)
         all.append(b)
         conn.send(content: all, completion: .contentProcessed { _ in conn.cancel() })
+    }
+}
+
+// 仅用于「保存参数」的数据结构（不包含任何触发词/目标词文字！）
+struct ClickParamsOnly: Codable {
+    var preAX: Double
+    var preAY: Double
+    var preAIntervalMs: Int
+    var preACount: Int
+    var triggerX: Double
+    var triggerY: Double
+    var actionX: Double
+    var actionY: Double
+    var globalClickGapSec: Double
+    var intervalSec: Double
+    var clickIntervalMs: Int
+    var clickTimes: Int
+    var tapTrigger: Bool
+}
+
+// 用于「保存文字」的文字组合结构（只包含触发词与目标词）
+struct SavedWordPair: Identifiable, Codable {
+    var id: UUID
+    var triggers: String
+    var targets: String
+
+    init(triggers: String, targets: String) {
+        self.id = UUID()
+        self.triggers = triggers
+        self.targets = targets
     }
 }
