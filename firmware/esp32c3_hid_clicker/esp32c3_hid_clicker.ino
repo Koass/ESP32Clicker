@@ -334,8 +334,8 @@ void handleCommand(String cmd) {
   cmd.toUpperCase();
   Serial.println("[CMD] " + cmd);
 
-  String tk[8];
-  int n = splitTokens(cmd, tk, 8);
+  String tk[12];
+  int n = splitTokens(cmd, tk, 12);
 
   if (cmd == "PING") {
     notifyText("PONG HID-MOUSE READY");
