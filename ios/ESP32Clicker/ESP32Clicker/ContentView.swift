@@ -23,6 +23,7 @@ struct ContentView: View {
 
     // MARK: - 连接区域
 
+    @ViewBuilder
     private var connectionSection: some View {
         Section(header: Text("设备连接（控制通道）")) {
             HStack(spacing: 10) {
@@ -102,6 +103,7 @@ struct ContentView: View {
 
     // MARK: - 手动控制
 
+    @ViewBuilder
     private var manualControlSection: some View {
         Section(header: Text("手动测试与光标微调")) {
             HStack(spacing: 12) {
@@ -146,6 +148,7 @@ struct ContentView: View {
 
     // MARK: - 自动连点
 
+    @ViewBuilder
     private var autoClickSection: some View {
         Section(header: Text("自动连点（指令下发后由 ESP32 独立执行）")) {
             VStack(alignment: .leading) {
@@ -218,6 +221,7 @@ struct ContentView: View {
 
     // MARK: - 日志
 
+    @ViewBuilder
     private var logSection: some View {
         Section(header: Text("通讯日志（最新在上）")) {
             if ble.logs.isEmpty {
