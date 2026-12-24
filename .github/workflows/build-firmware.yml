@@ -1,64 +1,41 @@
 name: Build ESP32-C3 Firmware
-
-on:
-  workflow_dispatch:
+'on':
+  workflow_dispatch: {}
   push:
-    branches: [ main, master ]
+    branches:
+    - main
+    - master
     paths:
-      - "firmware/**"
-      - ".github/workflows/build-firmware.yml"
-
+    - firmware/**
+    - .github/workflows/build-firmware.yml
 jobs:
   build-firmware:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: 检出代码
-        uses: actions/checkout@v4
+    - name: Checkout
+      uses: actions/checkout@v4
+    - name: Install Arduino CLI
+      uses: arduino/setup-arduino-cli@v2
+    - name: Install ESP32 core and NimBLE 2.6.1
+      run: 'arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
 
-      - name: 安装 Arduino CLI
-        uses: arduino/setup-arduino-cli@v2
+        arduino-cli core update-index
 
-      - name: 安装 ESP32-C3 核心与 NimBLE 2.6.1
-        run: |
-          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-          arduino-cli core update-index
-          arduino-cli core install esp32:esp32@3.1.3
-          arduino-cli lib install "NimBLE-Arduino@2.6.1"
-          arduino-cli core list
-          arduino-cli lib list
+        arduino-cli core install esp32:esp32@3.1.3
 
-      - name: 编译 ESP32-C3 固件（开启 USB CDC 串口）
-        run: |
-          arduino-cli compile \
-            --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \
-            --build-property build.partitions=no_ota \
-            --output-dir build_out \
-            --export-binaries \
-            firmware/esp32c3_hid_clicker
-          ls -la build_out
+        arduino-cli lib install "NimBLE-Arduino@2.6.1"
 
-      - name: 生成单文件合并固件（0x0 一键写入）
-        run: |
-          python3 -m pip install --upgrade esptool
-          BOOT_BIN=$(find build_out -name "*.bootloader.bin" | head -1)
-          PART_BIN=$(find build_out -name "*.partitions.bin" | head -1)
-          APP_BIN=$(find build_out -maxdepth 1 -name "*.ino.bin" | head -1)
-          BOOT_APP0=$(find "$HOME/.arduino15/packages/esp32/hardware/esp32" -name "boot_app0.bin" | head -1)
-          echo "Using bootloader=$BOOT_BIN partitions=$PART_BIN app=$APP_BIN boot_app0=$BOOT_APP0"
-          esptool --chip esp32c3 merge_bin -o build_out/esp32c3_clicker_merged_0x0.bin \
-            0x0 "$BOOT_BIN" \
-            0x8000 "$PART_BIN" \
-            0xe000 "$BOOT_APP0" \
-            0x10000 "$APP_BIN"
-          cp "$BOOT_BIN" build_out/bootloader.bin
-          cp "$PART_BIN" build_out/partitions.bin
-          cp "$BOOT_APP0" build_out/boot_app0.bin
-          ls -la build_out
+        arduino-cli core list
 
-      - name: 打包固件产物
-        uses: actions/upload-artifact@v4
-        with:
-          name: ESP32C3-Firmware-Bin
-          path: build_out/*.bin
-          if-no-files-found: error
+        arduino-cli lib list'
+    - name: Compile ESP32-C3 firmware (USB CDC on boot)
+      run: "arduino-cli compile \\\n  --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \\\n  --output-dir build_out \\\n  --export-binaries \\\n  firmware/esp32c3_hid_clicker\nls -la build_out"
+    - name: Merge with verified 4MB bootloader and factory partition table
+      run: "python3 -m pip install --upgrade esptool\nAPP_BIN=$(find build_out -maxdepth 1 -name \"*.ino.bin\" | head -1)\nBOOT_BIN=\"firmware/prebuilt/bootloader.bin\"\nPART_BIN=\"firmware/prebuilt/partitions.bin\"\necho \"Using bootloader=$BOOT_BIN partitions=$PART_BIN app=$APP_BIN\"\nesptool --chip esp32c3 merge-bin -o build_out/esp32c3_clicker_merged_0x0.bin --flash-mode dio --flash-freq 80m --flash-size 4MB \\\n  0x0 \"$BOOT_BIN\" \\\n  0x8000 \"$PART_BIN\" \\\n  0x10000 \"$APP_BIN\"\ncp \"$BOOT_BIN\" build_out/bootloader.bin\ncp \"$PART_BIN\" build_out/partitions.bin\nls -la build_out"
+    - name: Upload firmware binaries
+      uses: actions/upload-artifact@v4
+      with:
+        name: ESP32C3-Firmware-Bin
+        path: build_out/*.bin
+        if-no-files-found: error
