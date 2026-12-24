@@ -328,7 +328,7 @@ struct HomeMergedView: View {
                         Button("停止所有点击") {
                             hub.stopAll()
                             ble.stopAutoClick()
-                        }.font(.caption).fontWeight(.bold).foregroundColor(.white)
+                        }.font(.system(size: 12, weight: .bold)).foregroundColor(.white)
                             .padding(.horizontal, 12).padding(.vertical, 6)
                             .background(Color.red).cornerRadius(8)
                     }
@@ -549,7 +549,7 @@ struct DeviceLogView: View {
 
                 Section(header: Text("配对问题处理")) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("遇到 Peer removed pairing information：").font(.caption).fontWeight(.medium)
+                        Text("遇到 Peer removed pairing information：").font(.system(size: 12, weight: .medium))
                         Text("1. 手机设置→蓝牙→忽略 ESP32-Mouse，开关一次蓝牙后重新配对。\n2. 或连接后点上方「重置蓝牙配对」；也可长按板载 BOOT 键 5 秒清空配对。")
                             .font(.caption2).foregroundColor(.secondary)
                     }
