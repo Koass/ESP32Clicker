@@ -124,3 +124,15 @@ ESP32Clicker/
         ├── ContentView.swift                     # 中文控制界面（连接、单击、方向微调、连点、日志）
         └── Info.plist                            # 蓝牙权限说明与后台蓝牙模式声明
 ```
+
+
+---
+
+## 附：ESP32-C3 真机刷机验证记录（重要避坑）
+
+- 部分 ESP32-C3 开发板（如使用博雅 Boya `0x68` Flash 芯片的板子）搭配 Arduino ESP32 3.1.3 预编译 bootloader 时，即使分区表 MD5 正确、写入哈希校验通过，也会循环报错：
+  `E (15) boot: No bootable app partitions in the partition table`
+- 根因：预编译 bootloader 内部识别的 Flash 容量/分区边界与 `0x10000` 处应用分区大小不匹配（bootloader 默认日志级别不打印完整分区表 INFO 列表，掩盖了真实原因）。
+- 解决方案（已在真机验证通过）：使用 ESP-IDF v5.3.2 显式配置 `CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y`（DIO / 80MHz）重新编译干净 bootloader，配合单一 `factory` 分区表（`factory` 位于 `0x10000`，大小 `2MB`），应用固件 `.ino.bin` 编译参数用 `esp32:esp32:esp32c3:CDCOnBoot=cdc`（USB CDC 开启，方便串口测试）。
+- 工作流 `.github/workflows/debug-bootloader.yml` 已改为直接生成上述干净可用的 4MB `bootloader`（artifact `bootloader-4mb-clean`）。合并后用 `esptool write-flash 0x0` 一次刷入即可。
+
