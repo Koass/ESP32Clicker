@@ -229,13 +229,14 @@ final class LiveOCRSyncHub: ObservableObject {
     }
 
     /// 按所选开启时机武装并开启实时找字（mode: 0=立即, 1=延时秒, 2=上方目标时刻）
-    func armLiveNow(mode: Int, delaySec: Double, targetActualMs: Int64, burstCmd: String?, burstEnabled: Bool) {
+    func armLiveNow(mode: Int, delaySec: Double, targetActualMs: Int64, burstCmd: String?, burstEnabled: Bool, burstDurationMs: Double = 0) {
         config.autoClick = true
         config.armMode = mode
         config.armDelaySec = delaySec
         config.armTargetEpochMs = Double(targetActualMs)
         config.burstBeforeLive = burstEnabled
         config.initialBurstCmd = burstCmd
+        config.burstDurationMs = burstDurationMs
         config.armRequestId = Int(Date().timeIntervalSince1970 * 1000.0)
         manualSyncResult = "正在下发开启计划..."
         pushNow()

@@ -20,6 +20,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var armedStartEpochMs: Double? = nil
     private var pendingBurstCmd: String? = nil
     private var burstExecuted = true
+    private var burstHoldUntilEpochMs: Double? = nil
 
     private var isProcessingFrame = false
     private var lastFrameTime: TimeInterval = 0
@@ -137,6 +138,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 }
                 let bc = (newConfig.effectiveBurstBeforeLive ? (newConfig.initialBurstCmd ?? "") : "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
+                burstHoldUntilEpochMs = nil
                 if bc.isEmpty { pendingBurstCmd = nil; burstExecuted = true }
                 else { pendingBurstCmd = bc; burstExecuted = false }
             }
@@ -295,11 +297,19 @@ final class SampleHandler: RPBroadcastSampleHandler {
         if !burstExecuted {
             burstExecuted = true
             if let bc = pendingBurstCmd, !bc.isEmpty {
-                forwardCommandToApp(bc, reason: "首轮连点任务")
+                forwardCommandToApp(bc, reason: "前置单 A 连点")
                 lastAnyClickTime = nowTs
-                status.lastAction = "已到开启时刻：已先交主 App 下发首轮任务，下一轮起执行规则"
+                let durMs = max(0, min(120000, currentConfig.burstDurationMs ?? 0))
+                burstHoldUntilEpochMs = nowMs + durMs + 300.0 // 单A预计耗时 + 0.3秒缓冲后才进入实时找字
+                status.lastAction = "已下发前置单 A 连点（\(bc)），单 A 点完后自动进入实时找字"
                 return
             }
+        }
+
+        // 前置单 A 还在点：只识别不点击，等单 A 真正结束再实时点击
+        if let holdUntil = burstHoldUntilEpochMs, nowMs < holdUntil {
+            status.lastAction = String(format: "前置单 A 执行中，%.1f 秒后自动开启实时找字点击", (holdUntil - nowMs) / 1000.0)
+            return
         }
 
         // C. 两次自动点击最小间隔

@@ -50,6 +50,7 @@ struct LiveOCRConfig: Codable {
     var fixedXPercent: Double? = nil          // 指定位置 X% (0~100)
     var fixedYPercent: Double? = nil          // 指定位置 Y% (0~100)
     var rules: [OCRRuleItem]? = nil            // 多条 识别文字->坐标 规则填空列表（优先于单一关键词）
+    var burstDurationMs: Double? = nil        // 前置单A连点预计耗时毫秒（点完再开启实时找字）
 
     var effectiveClickFixedPos: Bool {
         clickFixedPos ?? true // 默认使用规则右侧坐标点击，可切换为点文字本身
