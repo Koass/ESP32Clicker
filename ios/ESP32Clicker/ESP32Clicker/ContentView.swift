@@ -3,6 +3,13 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var coordState = CoordState()
 
+    private func percentBinding(_ b: Binding<Double>) -> Binding<String> {
+        Binding(
+            get: { String(format: "%.4g", b.wrappedValue) },
+            set: { b.wrappedValue = min(100.0, max(0.0, Double($0) ?? 0)) }
+        )
+    }
+
     var body: some View {
         TabView {
             HomeMergedView()
@@ -254,12 +261,43 @@ struct HomeMergedView: View {
 
                 Section(header: Text("实时找字（自动看屏识别文字点击）")) {
                     HStack {
-                        Text("目标关键词（自动保存输入）").font(.caption).foregroundColor(.secondary)
+                        Text("规则填空列表（文字 → X,Y 坐标）").font(.caption).foregroundColor(.secondary)
                         Spacer()
                         SystemBroadcastPickerBox().frame(width: 42, height: 42)
                         Button("收起键盘") { hub.hideKeyboard() }.font(.caption)
                     }
-                    TextEditor(text: $hub.config.keywordsText).frame(minHeight: 52, maxHeight: 72)
+                    VStack(spacing: 6) {
+                        Picker("命中后点击位置", selection: Binding(get: { hub.config.effectiveClickFixedPos }, set: { hub.config.clickFixedPos = $0 })) {
+                            Text("按右侧坐标").tag(true)
+                            Text("点文字本身").tag(false)
+                        }.pickerStyle(.segmented)
+
+                        ForEach($hub.rules, id: \.id) { ruleBinding in
+                            HStack(spacing: 5) {
+                                TextField("文字 如:立即预订", text: ruleBinding.keyword)
+                                    .font(.caption).textFieldStyle(.roundedBorder)
+                                TextField("X", text: percentBinding(ruleBinding.x))
+                                    .keyboardType(.decimalPad).multilineTextAlignment(.center)
+                                    .textFieldStyle(.roundedBorder).frame(width: 40).font(.caption)
+                                TextField("Y", text: percentBinding(ruleBinding.y))
+                                    .keyboardType(.decimalPad).multilineTextAlignment(.center)
+                                    .textFieldStyle(.roundedBorder).frame(width: 40).font(.caption)
+                                Button("删") { hub.removeRule(id: ruleBinding.wrappedValue.id) }
+                                    .font(.caption2).foregroundColor(.red)
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            Button("+ 添加一行点击项") { hub.addRule() }.font(.caption).buttonStyle(.bordered)
+                            Button("填入示例两行") {
+                                hub.rules = [
+                                    OCRRuleItem(keyword: "立即预订", x: 50, y: 50),
+                                    OCRRuleItem(keyword: "确定", x: 90, y: 96)
+                                ]
+                                hub.pushNow()
+                            }.font(.caption2).buttonStyle(.bordered)
+                        }
+                    }
                     TextField("排除词（有则不点目标，默认：支付）", text: Binding(get: { hub.config.blockKeywordsText ?? "支付" }, set: { hub.config.blockKeywordsText = $0 }))
                         .font(.subheadline).textFieldStyle(.roundedBorder)
                     VStack(spacing: 6) {

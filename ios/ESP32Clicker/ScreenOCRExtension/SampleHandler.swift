@@ -262,7 +262,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         status.lastRecognized = Array(items.map { $0.raw }.prefix(15))
         status.updatedAt = Date().timeIntervalSince1970
 
-        let keywords = currentConfig.keywordList
+        let rules = currentConfig.effectiveRules()
         var blockHitWord: String? = nil
         for bw in currentConfig.blockKeywordList {
             let bwNorm = bw.components(separatedBy: .whitespacesAndNewlines).joined()
@@ -272,10 +272,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
+        // A. 定时开启未到点：只识别预览，不点击
         let nowMs = nowTs * 1000.0
         if let armStart = armedStartEpochMs, nowMs < armStart {
-            for kw in keywords {
-                let kwNorm = kw.components(separatedBy: .whitespacesAndNewlines).joined()
+            for r in rules {
+                let kwNorm = r.keyword.components(separatedBy: .whitespacesAndNewlines).joined()
                 if let hit = items.first(where: { $0.norm.localizedCaseInsensitiveContains(kwNorm) }) {
                     status.lastHit = "预览命中「\(hit.raw)」"
                     break
@@ -285,21 +286,23 @@ final class SampleHandler: RPBroadcastSampleHandler {
             return
         }
 
-        if keywords.isEmpty {
-            status.lastAction = "未设置关键词（仅识别显示）"
+        if rules.isEmpty {
+            status.lastAction = "未添加规则填空项（仅识别显示文字）"
             return
         }
 
+        // B. 开启前先执行一轮首轮任务
         if !burstExecuted {
             burstExecuted = true
             if let bc = pendingBurstCmd, !bc.isEmpty {
                 forwardCommandToApp(bc, reason: "首轮连点任务")
                 lastAnyClickTime = nowTs
-                status.lastAction = "已到开启时刻：已先交主 App 下发首轮任务，下一轮起实时找字"
+                status.lastAction = "已到开启时刻：已先交主 App 下发首轮任务，下一轮起执行规则"
                 return
             }
         }
 
+        // C. 两次自动点击最小间隔
         if currentConfig.autoClick {
             let minGap = currentConfig.effectiveGlobalClickGapSec
             if nowTs - lastAnyClickTime < minGap {
@@ -309,44 +312,47 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
-        for kw in keywords {
-            let lastHitTime = perKeywordLastHit[kw] ?? 0
+        // D. 按顺序匹配每一条「文字 -> 坐标」规则
+        for rule in rules {
+            let kwKey = rule.keyword
+            let lastHitTime = perKeywordLastHit[kwKey] ?? 0
             if nowTs - lastHitTime < currentConfig.cooldownSec { continue }
-            let kwNorm = kw.components(separatedBy: .whitespacesAndNewlines).joined()
+            let kwNorm = rule.keyword.components(separatedBy: .whitespacesAndNewlines).joined()
             if let hit = items.first(where: { $0.norm.localizedCaseInsensitiveContains(kwNorm) }) {
                 if let bw = blockHitWord {
-                    status.lastHit = "看到目标「\(kw)」，但屏幕含排除词「\(bw)」"
-                    status.lastAction = "安全拦截：屏幕含「\(bw)」，已跳过点击「\(kw)」（未下发指令）"
+                    status.lastHit = "看到规则词「\(rule.keyword)」，但屏幕含排除词「\(bw)」"
+                    status.lastAction = "安全拦截：屏幕含「\(bw)」，已跳过点击「\(rule.keyword)」（未下发指令）"
                     return
                 }
-                perKeywordLastHit[kw] = nowTs
-                status.lastHit = "命中「\(kw)」-> 「\(hit.raw)」(\(String(format: "%.1f", hit.x))%, \(String(format: "%.1f", hit.y))%)"
+
+                perKeywordLastHit[kwKey] = nowTs
+                let useRulePos = currentConfig.effectiveClickFixedPos
+                let targetXPct = useRulePos ? min(100, max(0, rule.x)) : hit.x
+                let targetYPct = useRulePos ? min(100, max(0, rule.y)) : hit.y
 
                 if !currentConfig.autoClick {
-                    status.lastAction = "已命中文字，但自动点击开关为关（未下发指令）"
-                } else {
-                    let useFixed = currentConfig.effectiveClickFixedPos
-                    let targetXPct = useFixed ? currentConfig.effectiveFixedX : hit.x
-                    let targetYPct = useFixed ? currentConfig.effectiveFixedY : hit.y
-                    let xRaw = Int((max(0, min(100, targetXPct)) / 100.0 * 32767.0).rounded())
-                    let yRaw = Int((max(0, min(100, targetYPct)) / 100.0 * 32767.0).rounded())
-                    let times = max(1, min(20, currentConfig.clickTimes))
-                    let interval = max(50, min(1000, currentConfig.clickIntervalMs))
-                    forwardCommandToApp("TAPAT \(xRaw) \(yRaw) \(times) \(interval)", reason: useFixed ? "命中文字点指定位置" : "命中文字点文字位置")
-                    lastAnyClickTime = nowTs
-                    if useFixed {
-                        status.lastAction = "命中关键词 -> 点击指定位置 (\(String(format: "%.1f", targetXPct))%, \(String(format: "%.1f", targetYPct))%) 已交主 App 发送"
-                    } else {
-                        status.lastAction = "已识别并交主 App 发送点击：(\(xRaw),\(yRaw)) x\(times)"
-                    }
+                    status.lastHit = "命中规则「\(rule.keyword)」-> 指定位置 (\(String(format: "%.1f", targetXPct))%, \(String(format: "%.1f", targetYPct))%)"
+                    status.lastAction = "已命中规则，但实时自动点击开关为关（未下发指令）"
+                    return
                 }
+
+                let xRaw = Int((max(0, min(100, targetXPct)) / 100.0 * 32767.0).rounded())
+                let yRaw = Int((max(0, min(100, targetYPct)) / 100.0 * 32767.0).rounded())
+                let times = max(1, min(20, currentConfig.clickTimes))
+                let interval = max(50, min(1000, currentConfig.clickIntervalMs))
+                forwardCommandToApp("TAPAT \(xRaw) \(yRaw) \(times) \(interval)", reason: "规则命中")
+                lastAnyClickTime = nowTs
+                status.lastHit = "命中「\(rule.keyword)」（文字在 \(String(format: "%.1f", hit.x))%,\(String(format: "%.1f", hit.y))%）"
+                status.lastAction = useRulePos
+                    ? "按该行坐标点击 (\(String(format: "%.1f", targetXPct))%, \(String(format: "%.1f", targetYPct))%) 已交主 App 发送"
+                    : "点文字本身 (\(xRaw),\(yRaw)) 已交主 App 发送"
                 return
             }
         }
         if let bw = blockHitWord {
-            status.lastAction = "屏幕含排除词「\(bw)」，保护中（未命中目标词）"
+            status.lastAction = "屏幕含排除词「\(bw)」，保护中（未命中规则词）"
         } else {
-            status.lastAction = "未命中当前关键词（" + keywords.joined(separator: " / ") + "）"
+            status.lastAction = "未命中任何规则词（共 \(rules.count) 条规则扫描中）"
         }
     }
 }

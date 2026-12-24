@@ -1,6 +1,34 @@
 import Foundation
 import Network
 
+struct OCRRuleItem: Codable {
+    var id: UUID = UUID()
+    var keyword: String
+    var x: Double
+    var y: Double
+    var enabled: Bool
+
+    init(keyword: String, x: Double, y: Double, enabled: Bool = true) {
+        self.keyword = keyword
+        self.x = x
+        self.y = y
+        self.enabled = enabled
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case keyword, x, y, enabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.keyword = try c.decodeIfPresent(String.self, forKey: .keyword) ?? ""
+        self.x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 50.0
+        self.y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 50.0
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.id = UUID()
+    }
+}
+
 struct LiveOCRConfig: Codable {
     var keywordsText: String = "领取\n立即购买\n确定"
     var autoClick: Bool = false
@@ -21,9 +49,17 @@ struct LiveOCRConfig: Codable {
     var clickFixedPos: Bool? = nil            // true=识别到文字后点击指定坐标，false/nil=点击文字本身
     var fixedXPercent: Double? = nil          // 指定位置 X% (0~100)
     var fixedYPercent: Double? = nil          // 指定位置 Y% (0~100)
+    var rules: [OCRRuleItem]? = nil            // 多条 识别文字->坐标 规则填空列表（优先于单一关键词）
 
     var effectiveClickFixedPos: Bool {
-        clickFixedPos ?? false
+        clickFixedPos ?? true // 默认使用规则右侧坐标点击，可切换为点文字本身
+    }
+
+    func effectiveRules() -> [OCRRuleItem] {
+        if let r = rules, !r.isEmpty {
+            return r.filter { $0.enabled && !$0.keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        }
+        return keywordList.map { OCRRuleItem(keyword: $0, x: effectiveFixedX, y: effectiveFixedY) }
     }
 
     var effectiveFixedX: Double {

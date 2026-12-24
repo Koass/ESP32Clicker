@@ -31,6 +31,12 @@ final class LiveOCRSyncHub: ObservableObject {
     @Published var config: LiveOCRConfig {
         didSet { persistConfig() }
     }
+    @Published var rules: [OCRRuleItem] = [] {
+        didSet {
+            config.rules = rules
+            config.keywordsText = rules.map { $0.keyword }.joined(separator: "\n")
+        }
+    }
     @Published var savedItems: [SavedTextItem] = []
     @Published var statusObj = LiveOCRStatus()
     @Published var bridgeOnline: Bool = false
@@ -62,6 +68,13 @@ final class LiveOCRSyncHub: ObservableObject {
             self.config = c
         }
         keepAliveEnabled = UserDefaults.standard.object(forKey: "liveOCRKeepAliveEnabled") as? Bool ?? true
+        if let existing = self.config.rules, !existing.isEmpty {
+            self.rules = existing
+        } else if !self.config.keywordList.isEmpty && self.config.keywordList != ["领取", "立即购买", "确定"] {
+            self.rules = self.config.keywordList.map { OCRRuleItem(keyword: $0, x: self.config.effectiveFixedX, y: self.config.effectiveFixedY) }
+        } else {
+            self.rules = [OCRRuleItem(keyword: "立即预订", x: 50, y: 50), OCRRuleItem(keyword: "确定", x: 90, y: 96)]
+        }
         loadItems()
         timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             self?.tick()
@@ -264,6 +277,16 @@ final class LiveOCRSyncHub: ObservableObject {
 
     private func encodeTest(_ action: String) -> Data {
         return (try? JSONEncoder().encode(LiveTestRequest(action: action))) ?? Data()
+    }
+
+    func addRule() {
+        var next = OCRRuleItem(keyword: "", x: 50, y: 50)
+        if let last = rules.last { next.x = last.x; next.y = last.y }
+        rules.append(next)
+    }
+
+    func removeRule(id: UUID) {
+        rules.removeAll { $0.id == id }
     }
 
     func saveCurrentText() {
