@@ -155,3 +155,22 @@ ESP32Clicker/
 ### 固件构建说明（v2）
 - `.github/workflows/build-firmware.yml` 编译 `.ino`（`CDCOnBoot=cdc`）后，不再使用 Arduino 预编译 bootloader/OTA 分区表，而是固定合并 `firmware/prebuilt/` 下已验证的 4MB 干净 bootloader（`0x0`）与 factory 单分区表（`0x8000`），应用位于 `0x10000`，生成 `esp32c3_clicker_merged_0x0.bin` 单文件合并镜像。
 
+
+---
+
+## 新增：双坐标点击（v2.2）
+
+支持两个屏幕位置 A、B 交替/顺序点击（A → B → A → B…），常用于“先点购买、再点确认/提交”这类两步联动或抢购场景。
+
+### 固件指令
+- `DUAL <x1> <y1> <x2> <y2> <intervalMs> <rounds>`：立即双坐标交替点击。坐标 `0~32767`（屏幕比例），间隔最小 `80ms`（留足光标跨点移动与稳定时间）；`rounds` 为轮数（1 轮 = A、B 各一下；`rounds=1` 即“按顺序先点 A 再点 B”；`rounds=0` 无限轮直到 `STOP`）。
+- `ATDUAL <targetEpochMs> <intervalMs> <rounds> <x1> <y1> <x2> <y2>`：先 `TIME` 对时，指定 Unix 毫秒时间到点准点启动双坐标交替点击。
+- 每次从 A 切到 B 时，状态机在精确按压时刻前 **55ms** 发送单独移动帧让光标就位，按下帧保持坐标，原坐标处松开后才切换下一点标志；计时使用 `esp_timer_get_time()` 固定步长推进，实测 3 轮共 6 下点击误差在 2ms 内。
+
+### App 界面
+- 「双坐标点击」分区支持手动输入 A/B 百分比、一键取「上方坐标」或「OCR 识别选中的文字」填入 A/B，「A↔B 交换」，以及「试试点 A / 试试点 B」。
+- 执行模式支持「按顺序点一轮（先 A 后 B）」、设定轮数/无限轮交替连点、「延时 N 秒后启动」（ESP32 本地计时）以及按「同步时间」设定时刻准点启动（`ATDUAL`）。
+
+### 刷机提示（保留配对记录）
+日常升级固件只需重写应用分区 `0x10000`（`esptool write-flash 0x10000 esp32c3_hid_clicker.ino.bin`），**不要全片擦除或全量刷合并镜像**，避免覆盖 `0x9000` 的 NVS 配对密钥导致重新配对冲突。
+
