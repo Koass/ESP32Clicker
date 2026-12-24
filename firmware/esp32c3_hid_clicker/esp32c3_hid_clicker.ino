@@ -168,6 +168,73 @@ void sendRelReport(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel);
 void sendAbsReport(uint8_t buttons, uint16_t x, uint16_t y);
 void releaseAllButtons();
 void stopJob(bool sendAck);
+
+static inline uint64_t localNowUs() {
+  return (uint64_t)esp_timer_get_time();
+}
+static inline int64_t epochNowUs() {
+  return (int64_t)localNowUs() + g_clockOffsetUs;
+}
+
+void notifyText(const String& msg) {
+  String logLine = "[ESP32] ";
+  logLine += msg;
+  Serial.println(logLine);
+  if (g_nusTx != nullptr) {
+    String out = msg + "\n";
+    g_nusTx->setValue((const uint8_t*)out.c_str(), out.length());
+    g_nusTx->notify();
+  }
+}
+
+void sendRelReport(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel) {
+  if (g_inputMouse == nullptr) return;
+  uint8_t report[4] = { buttons, (uint8_t)dx, (uint8_t)dy, (uint8_t)wheel };
+  g_inputMouse->setValue(report, sizeof(report));
+  g_inputMouse->notify();
+  if (buttons & 0x01) {
+    g_heldChannel = 1;
+    g_heldSinceMs = millis();
+  } else if (g_heldChannel == 1) {
+    g_heldChannel = 0;
+  }
+}
+
+// GATT 载荷不含 Report ID：仅 [buttons, x_lo, x_hi, y_lo, y_hi] 共 5 字节
+void sendAbsReport(uint8_t buttons, uint16_t x, uint16_t y) {
+  if (g_inputAbsMouse == nullptr) return;
+  x = (x > ABS_MAX) ? ABS_MAX : x;
+  y = (y > ABS_MAX) ? ABS_MAX : y;
+  g_absCurX = x;
+  g_absCurY = y;
+  uint8_t report[5] = { buttons, (uint8_t)(x & 0xFF), (uint8_t)(x >> 8), (uint8_t)(y & 0xFF), (uint8_t)(y >> 8) };
+  g_inputAbsMouse->setValue(report, sizeof(report));
+  g_inputAbsMouse->notify();
+  if (buttons & 0x01) {
+    g_heldChannel = 2;
+    g_heldSinceMs = millis();
+  } else if (g_heldChannel == 2) {
+    g_heldChannel = 0;
+  }
+}
+
+void releaseAllButtons() {
+  // 两路都发一次全松开，彻底杜绝按键卡住
+  sendRelReport(0x00, 0, 0, 0);
+  sendAbsReport(0x00, g_absCurX, g_absCurY);
+  g_heldChannel = 0;
+}
+
+void stopJob(bool sendAck) {
+  bool wasActive = g_job.active || (g_heldChannel != 0);
+  g_job.active = false;
+  g_job.phase = PH_IDLE;
+  releaseAllButtons();
+  if (sendAck || wasActive) {
+    notifyText("OK STOP");
+  }
+}
+
 void startJob(uint64_t delayUs, uint32_t intervalMs, int32_t times, bool useAbs, uint16_t ax, uint16_t ay, bool moveEach) {
   stopJob(false);
   if (intervalMs < 30) intervalMs = 30;
