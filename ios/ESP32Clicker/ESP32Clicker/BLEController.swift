@@ -19,25 +19,32 @@ struct LogItem: Identifiable {
 /// 注意：App 只负责连接 ESP32 的「自定义串口服务 NUS」发送指令；
 /// 绝不主动 discover 或订阅 ESP32 的 0x1812 HID 服务 —— HID 鼠标由 iOS 系统蓝牙栈接管。
 final class BLEController: NSObject, ObservableObject {
-    // Nordic UART Service (NUS) UUID，需与 ESP32 固件保持一致
     let nusServiceUUID = CBUUID(string: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
     let rxCharUUID     = CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E") // App 写 -> ESP32 收
     let txCharUUID     = CBUUID(string: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E") // ESP32 发 -> App 收
     let hidServiceUUID = CBUUID(string: "1812")
 
     static let targetDeviceName = "ESP32-Mouse"
+    static let absMax = 32767
     private let savedPeripheralKey = "lastESP32PeripheralUUID"
 
     @Published var statusText = "正在初始化蓝牙..."
     @Published var isBluetoothReady = false
     @Published var isScanning = false
-    /// 表示 NUS 指令通道已就绪（不代表系统 HID 鼠标配对状态，两者共用一条 BLE 物理链路）
     @Published var isChannelReady = false
     @Published var isAutoClicking = false
+    @Published var isScheduledWaiting = false
     @Published var connectedDeviceName = ""
     @Published var lastReply = "暂无"
     @Published var discoveredDevices: [DiscoveredDevice] = []
     @Published var logs: [LogItem] = []
+
+    // 时钟同步状态
+    @Published var clockSynced = false
+    @Published var isSyncingClock = false
+    @Published var clockSyncStatus = "尚未对时"
+    @Published var clockResidualMs: Int? = nil
+    @Published var scheduledTargetEpochMs: Int64 = 0
 
     private var centralManager: CBCentralManager!
     private var connectedPeripheral: CBPeripheral?
@@ -48,6 +55,14 @@ final class BLEController: NSObject, ObservableObject {
     private var awaitingWriteResponse = false
     private var manualDisconnect = false
     private var autoReconnectPeripheral: CBPeripheral?
+
+    // 两段式对时（含 RTT 单程延迟补偿）状态
+    private var timeSyncStage = 0
+    private var lastTimeWriteT0: Double = 0
+    private var measuredOneWayMs: Double = 15.0
+    private var timeSyncCallbacks: [(Bool) -> Void] = []
+    private var timeSyncTimeoutItem: DispatchWorkItem?
+    private var pendingAtTargetEpochMs: Int64 = 0
 
     private lazy var timeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -60,6 +75,10 @@ final class BLEController: NSObject, ObservableObject {
         centralManager = CBCentralManager(delegate: self, queue: DispatchQueue.main, options: nil)
     }
 
+    private func nowEpochMsDouble() -> Double {
+        return Date().timeIntervalSince1970 * 1000.0
+    }
+
     // MARK: - 扫描与连接
 
     func startScanning() {
@@ -70,7 +89,6 @@ final class BLEController: NSObject, ObservableObject {
         manualDisconnect = false
         discoveredDevices.removeAll()
 
-        // 1) 查找系统当前已经作为鼠标连接着的设备（即使 ESP32 没在广播也能直接接管 NUS）
         let alreadyConnected = centralManager.retrieveConnectedPeripherals(withServices: [hidServiceUUID])
         for p in alreadyConnected where p.name == Self.targetDeviceName {
             appendLog("发现系统已连接的鼠标设备：\(p.name ?? "")，直接接入控制通道")
@@ -78,7 +96,6 @@ final class BLEController: NSObject, ObservableObject {
             return
         }
 
-        // 2) 尝试找回上次连接过的外设标识符
         if let str = UserDefaults.standard.string(forKey: savedPeripheralKey),
            let uuid = UUID(uuidString: str) {
             let known = centralManager.retrievePeripherals(withIdentifiers: [uuid])
@@ -89,7 +106,6 @@ final class BLEController: NSObject, ObservableObject {
             }
         }
 
-        // 3) 普通扫描（不带服务过滤，因为 128-bit NUS UUID 不在主广播包里，按广播名筛选）
         centralManager.scanForPeripherals(withServices: nil, options: [
             CBCentralManagerScanOptionAllowDuplicatesKey: false
         ])
@@ -97,7 +113,6 @@ final class BLEController: NSObject, ObservableObject {
         statusText = "正在搜索 \(Self.targetDeviceName)..."
         appendLog("开始扫描蓝牙设备...")
 
-        // 8 秒后停止扫描，省电
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
             guard let self = self, self.isScanning else { return }
             self.stopScan()
@@ -124,9 +139,9 @@ final class BLEController: NSObject, ObservableObject {
         manualDisconnect = true
         autoReconnectPeripheral = nil
         isAutoClicking = false
+        isScheduledWaiting = false
         pendingCommands.removeAll()
         if let p = connectedPeripheral, p.state == .connected {
-            // 先通知 ESP32 停止连点并松开按键，稍候再断开连接
             send("STOP")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                 self?.centralManager.cancelPeripheralConnection(p)
@@ -147,16 +162,33 @@ final class BLEController: NSObject, ObservableObject {
         drainQueue()
     }
 
-    func sendTestPing() {
-        send("PING")
+    func sendTestPing() { send("PING") }
+    func tap() { send("TAP") }
+    func move(dx: Int, dy: Int) { send("MOVE \(dx) \(dy)") }
+    func moveClick(dx: Int, dy: Int) { send("MOVECLICK \(dx) \(dy)") }
+
+    static func percentToRaw(_ percent: Double) -> Int {
+        let p = min(100.0, max(0.0, percent))
+        return Int((p / 100.0 * Double(absMax)).rounded())
     }
 
-    func tap() {
-        send("TAP")
+    func moveAt(xPercent: Double, yPercent: Double) {
+        let x = Self.percentToRaw(xPercent)
+        let y = Self.percentToRaw(yPercent)
+        send("MOVEAT \(x) \(y)")
     }
 
-    func move(dx: Int, dy: Int) {
-        send("MOVE \(dx) \(dy)")
+    func tapAt(xPercent: Double, yPercent: Double) {
+        let x = Self.percentToRaw(xPercent)
+        let y = Self.percentToRaw(yPercent)
+        send("TAPAT \(x) \(y)")
+    }
+
+    func startPositionAutoClick(xPercent: Double, yPercent: Double, intervalMs: Int, times: Int) {
+        let x = Self.percentToRaw(xPercent)
+        let y = Self.percentToRaw(yPercent)
+        isAutoClicking = true
+        send("AUTOAT \(x) \(y) \(max(30, intervalMs)) \(max(0, times))")
     }
 
     func startAutoClick(intervalMs: Int, times: Int) {
@@ -164,7 +196,6 @@ final class BLEController: NSObject, ObservableObject {
         send("AUTO \(max(30, intervalMs)) \(max(0, times))")
     }
 
-    /// 下发延时连点指令：计时在 ESP32 端执行，发出后立刻切换其他 App 也不受影响
     func startDelayAutoClick(delayMs: Int, intervalMs: Int, times: Int) {
         isAutoClicking = true
         send("DELAY \(max(0, delayMs)) \(max(30, intervalMs)) \(max(0, times))")
@@ -172,9 +203,126 @@ final class BLEController: NSObject, ObservableObject {
 
     func stopAutoClick() {
         isAutoClicking = false
-        // 停止时丢弃队列中还没发出的积压指令，确保 STOP 第一时间送达 ESP32
+        isScheduledWaiting = false
         pendingCommands.removeAll()
         send("STOP")
+    }
+
+    // MARK: - 时间同步（对时）与同步时间点击
+
+    func queryClock() {
+        send("NOW")
+    }
+
+    /// 两段式精确对时：第 1 次测链路 RTT，第 2 次按单程延迟（RTT/2）补偿后写入手机标准 Unix 时间。
+    func syncClockWithDevice(completion: ((Bool) -> Void)? = nil) {
+        guard isChannelReady else {
+            appendLog("对时失败：控制通道未就绪")
+            completion?(false)
+            return
+        }
+        if let completion = completion {
+            timeSyncCallbacks.append(completion)
+        }
+        if isSyncingClock { return }
+
+        isSyncingClock = true
+        clockSynced = false
+        clockSyncStatus = "正在同步手机标准时间..."
+        timeSyncStage = 1
+        let ms = Int64(nowEpochMsDouble().rounded())
+        send("TIME \(ms)")
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isSyncingClock else { return }
+            self.finishClockSync(success: false)
+        }
+        timeSyncTimeoutItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+    }
+
+    private func finishClockSync(success: Bool) {
+        timeSyncTimeoutItem?.cancel()
+        timeSyncTimeoutItem = nil
+        isSyncingClock = false
+        if !success {
+            clockSynced = false
+            clockSyncStatus = "对时超时/失败，请检查连接后重试"
+            appendLog(clockSyncStatus)
+        }
+        timeSyncStage = 0
+        let callbacks = timeSyncCallbacks
+        timeSyncCallbacks.removeAll()
+        for cb in callbacks { cb(success) }
+    }
+
+    private func handleClockReply(_ clean: String) {
+        if clean == "OK TIME synced" {
+            if isSyncingClock && timeSyncStage == 1 {
+                let rtt = nowEpochMsDouble() - lastTimeWriteT0
+                measuredOneWayMs = min(80.0, max(0.0, rtt / 2.0))
+                timeSyncStage = 2
+                let compensatedMs = Int64((nowEpochMsDouble() + measuredOneWayMs).rounded())
+                send("TIME \(compensatedMs)")
+            } else if isSyncingClock && timeSyncStage == 2 {
+                clockSynced = true
+                clockSyncStatus = String(format: "已对时（单程延迟估算 %.1f ms）", measuredOneWayMs)
+                send("NOW")
+                finishClockSync(success: true)
+            }
+        } else if clean.hasPrefix("OK NOW ") {
+            // 格式：OK NOW <epochMs> <syncedFlag>
+            let parts = clean.split(separator: " ")
+            if parts.count >= 4, let espMs = Int64(parts[2]) {
+                clockSynced = (parts[3] == "1") || clockSynced
+                // 补偿回程通知延迟后的残差估算
+                let rawDiff = Double(espMs) - nowEpochMsDouble()
+                let residual = Int((rawDiff - measuredOneWayMs).rounded())
+                clockResidualMs = residual
+                clockSyncStatus = String(format: "已对时（残差约 %+d ms，单程 %.1f ms）", residual, measuredOneWayMs)
+            }
+        }
+    }
+
+    /// 同步时间点击：先在 ESP32 上对齐手机标准时间（含单程延迟补偿），再下发 AT 准点执行指令。
+    func startTimeSyncedClick(targetEpochMs: Int64, intervalMs: Int, times: Int,
+                              usePosition: Bool, xPercent: Double, yPercent: Double,
+                              resyncBefore: Bool) {
+        let interval = max(30, intervalMs)
+        let tCount = max(0, times)
+        let xRaw = Self.percentToRaw(xPercent)
+        let yRaw = Self.percentToRaw(yPercent)
+
+        let dispatchAT: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            self.pendingAtTargetEpochMs = targetEpochMs
+            if usePosition {
+                self.send("AT \(targetEpochMs) \(interval) \(tCount) \(xRaw) \(yRaw)")
+            } else {
+                self.send("AT \(targetEpochMs) \(interval) \(tCount)")
+            }
+        }
+
+        if resyncBefore || !clockSynced {
+            appendLog("正在执行对时，对时成功后下发定时指令...")
+            syncClockWithDevice { ok in
+                if ok {
+                    dispatchAT()
+                } else {
+                    appendLog("对时失败，已取消定时下发")
+                }
+            }
+        } else {
+            dispatchAT()
+        }
+    }
+
+    // MARK: - 内部队列与收发
+
+    private func noteCommandWritten(_ cmd: String) {
+        if cmd.hasPrefix("TIME ") {
+            lastTimeWriteT0 = nowEpochMsDouble()
+        }
     }
 
     private func drainQueue() {
@@ -188,20 +336,18 @@ final class BLEController: NSObject, ObservableObject {
 
             let useNoResponse = rx.properties.contains(.writeWithoutResponse)
             if useNoResponse {
-                guard peripheral.canSendWriteWithoutResponse else {
-                    // 底层缓冲区已满，等 peripheralIsReady 回调再续发
-                    return
-                }
+                guard peripheral.canSendWriteWithoutResponse else { return }
                 peripheral.writeValue(data, for: rx, type: .withoutResponse)
+                noteCommandWritten(cmd)
                 pendingCommands.removeFirst()
                 appendLog("→ \(cmd)")
             } else {
                 guard !awaitingWriteResponse else { return }
                 awaitingWriteResponse = true
                 peripheral.writeValue(data, for: rx, type: .withResponse)
+                noteCommandWritten(cmd)
                 pendingCommands.removeFirst()
                 appendLog("→ \(cmd)")
-                // .withResponse 类型需要等 didWriteValueFor 回调后再发下一条
                 return
             }
         }
@@ -210,8 +356,8 @@ final class BLEController: NSObject, ObservableObject {
     private func appendLog(_ text: String) {
         let item = LogItem(time: timeFormatter.string(from: Date()), text: text)
         logs.insert(item, at: 0)
-        if logs.count > 120 {
-            logs.removeLast(logs.count - 120)
+        if logs.count > 150 {
+            logs.removeLast(logs.count - 150)
         }
     }
 
@@ -221,8 +367,16 @@ final class BLEController: NSObject, ObservableObject {
         txCharacteristic = nil
         isChannelReady = false
         isAutoClicking = false
+        isScheduledWaiting = false
         awaitingWriteResponse = false
         pendingCommands.removeAll()
+        clockSynced = false
+        timeSyncTimeoutItem?.cancel()
+        timeSyncTimeoutItem = nil
+        isSyncingClock = false
+        timeSyncCallbacks.removeAll()
+        timeSyncStage = 0
+        clockSyncStatus = "尚未对时"
     }
 }
 
@@ -235,7 +389,6 @@ extension BLEController: CBCentralManagerDelegate {
             isBluetoothReady = true
             statusText = "蓝牙就绪，请连接 ESP32-Mouse"
             appendLog("蓝牙已开启")
-            // 若系统蓝牙已经连上了 ESP32 鼠标，直接找回并接入 NUS
             let hidConnected = central.retrieveConnectedPeripherals(withServices: [hidServiceUUID])
             for p in hidConnected where p.name == Self.targetDeviceName {
                 appendLog("发现已连接的 ESP32 鼠标，自动接入控制通道")
@@ -264,21 +417,18 @@ extension BLEController: CBCentralManagerDelegate {
         guard !name.isEmpty else { return }
 
         let isTarget = (name == Self.targetDeviceName)
-        // 目标设备始终显示在列表里；其他有名称的设备也允许手动点选（方便改了固件名的用户）
         let item = DiscoveredDevice(id: peripheral.identifier, peripheral: peripheral,
                                     name: name, rssi: RSSI.intValue, isTargetName: isTarget)
         if let idx = discoveredDevices.firstIndex(where: { $0.id == peripheral.identifier }) {
             discoveredDevices[idx] = item
         } else {
             discoveredDevices.append(item)
-            // 目标设备排在最前面
             discoveredDevices.sort { lhs, rhs in
                 if lhs.isTargetName != rhs.isTargetName { return lhs.isTargetName }
                 return lhs.rssi > rhs.rssi
             }
         }
 
-        // 扫描到名为 ESP32-Mouse 的设备时自动连接（只取信号最强的一台）
         if isTarget && connectedPeripheral == nil && !manualDisconnect {
             if let best = discoveredDevices.filter({ $0.isTargetName }).max(by: { $0.rssi < $1.rssi }) {
                 connect(to: best.peripheral)
@@ -292,8 +442,6 @@ extension BLEController: CBCentralManagerDelegate {
         UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: savedPeripheralKey)
         statusText = "已连接，正在初始化控制通道..."
         appendLog("BLE 链路已连接，发现 NUS 串口服务...")
-
-        // 关键：只发现自定义 NUS 服务，不触碰系统的 0x1812 HID 服务，避免与系统鼠标驱动冲突
         peripheral.discoverServices([nusServiceUUID])
     }
 
@@ -310,7 +458,6 @@ extension BLEController: CBCentralManagerDelegate {
 
         if !manualDisconnect {
             statusText = "连接断开，正在自动重连..."
-            // iOS 对未连接的 peripheral 保持 connect 请求会在对方恢复广播时自动连接
             central.connect(peripheral, options: nil)
             autoReconnectPeripheral = peripheral
         } else {
@@ -356,9 +503,10 @@ extension BLEController: CBPeripheralDelegate {
             isChannelReady = true
             connectedDeviceName = peripheral.name ?? Self.targetDeviceName
             statusText = "已连接控制通道，可以发送指令"
-            appendLog("NUS 控制通道就绪！现在可以测试点击")
-            // 连接成功后发一次 PING 验证双向通讯
+            appendLog("NUS 控制通道就绪！")
             send("PING")
+            // 连接就绪后自动对时一次，确保定时点击随时可用
+            syncClockWithDevice()
         } else {
             statusText = "串口特征不完整，请检查固件"
             appendLog("特征列表不完整，RX/TX 未全部找到")
@@ -381,8 +529,23 @@ extension BLEController: CBPeripheralDelegate {
             if clean.isEmpty { continue }
             lastReply = clean
             appendLog("← \(clean)")
-            if clean.hasPrefix("OK STOP") || clean.hasPrefix("STATE IDLE") {
+
+            if clean.hasPrefix("OK TIME") || clean.hasPrefix("OK NOW") {
+                handleClockReply(clean)
+            } else if clean.hasPrefix("OK AT in ") {
+                isScheduledWaiting = true
                 isAutoClicking = false
+                scheduledTargetEpochMs = pendingAtTargetEpochMs
+            } else if clean.hasPrefix("OK AUTO") || clean.hasPrefix("OK DELAY") || clean.hasPrefix("OK AUTOAT") || clean.hasPrefix("OK TAPAT") {
+                if clean.hasPrefix("OK TAPAT") {
+                    // TAPAT 多次模式时状态栏保持空闲提示即可，完成后 ESP32 会发 STATE IDLE
+                } else {
+                    isAutoClicking = true
+                    isScheduledWaiting = false
+                }
+            } else if clean.hasPrefix("OK STOP") || clean.hasPrefix("STATE IDLE") || clean.hasPrefix("ERR") {
+                isAutoClicking = false
+                isScheduledWaiting = false
             }
         }
     }
