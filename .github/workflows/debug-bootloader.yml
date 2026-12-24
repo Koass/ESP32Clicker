@@ -1,51 +1,42 @@
-name: Build Debug Bootloader
-on:
-  workflow_dispatch:
-
+name: Build Diag Bootloader
+'on':
+  workflow_dispatch: {}
 jobs:
-  build-bl:
+  build-diag-bl:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     container:
       image: espressif/idf:v5.3.2
       options: --user root
     steps:
-      - name: Build debug bootloader with IDF env
-        shell: bash
-        run: |
-          export IDF_PATH=/opt/esp/idf
-          source /opt/esp/idf/export.sh
-          mkdir -p blproj/main
-          cd blproj
-          echo 'cmake_minimum_required(VERSION 3.16)' > CMakeLists.txt
-          echo 'include($ENV{IDF_PATH}/tools/cmake/project.cmake)' >> CMakeLists.txt
-          echo 'project(bl)' >> CMakeLists.txt
-          echo 'idf_component_register()' > main/CMakeLists.txt
-          echo 'void app_main(void) {}' > main/main.c
-          cat > sdkconfig.defaults <<'EOF'
-CONFIG_IDF_TARGET="esp32c3"
-CONFIG_BOOTLOADER_LOG_LEVEL_DEBUG=y
-CONFIG_BOOTLOADER_LOG_LEVEL=5
-CONFIG_LOG_DEFAULT_LEVEL_DEBUG=y
-CONFIG_LOG_DEFAULT_LEVEL=5
-CONFIG_ESPTOOLPY_FLASHFREQ_40M=y
-CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
-EOF
-          idf.py set-target esp32c3
-          python3 - <<'PY2'
-p = "sdkconfig"
-s = open(p).read()
-for k in ["CONFIG_BOOTLOADER_LOG_LEVEL_DEBUG", "CONFIG_BOOTLOADER_LOG_LEVEL=", "CONFIG_LOG_DEFAULT_LEVEL_DEBUG", "CONFIG_LOG_DEFAULT_LEVEL="]:
-    s = "\n".join(line for line in s.splitlines() if not line.startswith(k))
-s += "\nCONFIG_BOOTLOADER_LOG_LEVEL_DEBUG=y\nCONFIG_BOOTLOADER_LOG_LEVEL=5\nCONFIG_LOG_DEFAULT_LEVEL_DEBUG=y\nCONFIG_LOG_DEFAULT_LEVEL=5\n"
-open(p, "w").write(s)
-PY2
-          idf.py bootloader
-          ls -la build/bootloader/bootloader.bin
+    - name: Build bootloader with diag hooks
+      run: 'set -e
 
-      - name: Upload debug bootloader
-        uses: actions/upload-artifact@v4
-        with:
-          name: debug-bootloader
-          path: blproj/build/bootloader/bootloader.bin
-          if-no-files-found: error
+        export IDF_PATH=/opt/esp/idf
+
+        source /opt/esp/idf/export.sh
+
+        mkdir -p blproj/main blproj/bootloader_components/diag_hooks
+
+        printf "%s\n" "cmake_minimum_required(VERSION 3.16)" "include(\$ENV{IDF_PATH}/tools/cmake/project.cmake)" "project(blproj)" > blproj/CMakeLists.txt
+
+        printf "%s\n" "idf_component_register()" > blproj/main/CMakeLists.txt
+
+        printf "%s\n" "idf_component_register(SRCS \"hooks.c\")" > blproj/bootloader_components/diag_hooks/CMakeLists.txt
+
+        python3 -c "import base64;open(''blproj/bootloader_components/diag_hooks/hooks.c'',''wb'').write(base64.b64decode(''CiNpbmNsdWRlIDxzdGRpbnQuaD4KI2luY2x1ZGUgPHN0ZGlvLmg+CiNpbmNsdWRlICJlc3BfbG9nLmgiCiNpbmNsdWRlICJlc3Bfcm9tX3N5cy5oIgojaW5jbHVkZSAiYm9vdGxvYWRlcl9mbGFzaC5oIgoKdm9pZCBib290bG9hZGVyX2hvb2tzX2luY2x1ZGUodm9pZCkge30KCnN0YXRpYyB2b2lkIGR1bXBfaGV4KGNvbnN0IGNoYXIgKnRhZywgY29uc3QgdWludDhfdCAqcCwgaW50IG4pIHsKICAgIGVzcF9yb21fcHJpbnRmKCJESUFHICVzOiAiLCB0YWcpOwogICAgZm9yIChpbnQgaSA9IDA7IGkgPCBuOyBpKyspIHsKICAgICAgICBlc3Bfcm9tX3ByaW50ZigiJTAyeCIsIHBbaV0pOwogICAgfQogICAgZXNwX3JvbV9wcmludGYoIlxuIik7Cn0KCnZvaWQgYm9vdGxvYWRlcl9hZnRlcl9pbml0KHZvaWQpIHsKICAgIHVpbnQ4X3Qgc3BpX2JsWzMyXSwgc3BpX3B0WzY0XTsKICAgIGJvb3Rsb2FkZXJfZmxhc2hfcmVhZCgweDAsIHNwaV9ibCwgc2l6ZW9mKHNwaV9ibCksIGZhbHNlKTsKICAgIGJvb3Rsb2FkZXJfZmxhc2hfcmVhZCgweDgwMDAsIHNwaV9wdCwgc2l6ZW9mKHNwaV9wdCksIGZhbHNlKTsKICAgIGR1bXBfaGV4KCJTUElfUkVBRCAweDAwMDAiLCBzcGlfYmwsIDMyKTsKICAgIGR1bXBfaGV4KCJTUElfUkVBRCAweDgwMDAiLCBzcGlfcHQsIDY0KTsKCiAgICBjb25zdCB1aW50OF90ICptYXAwID0gKGNvbnN0IHVpbnQ4X3QgKilib290bG9hZGVyX21tYXAoMHgwLCAweDEwMCk7CiAgICBpZiAobWFwMCkgZHVtcF9oZXgoIk1NVV9NQVAgIDB4MDAwMCIsIG1hcDAsIDMyKTsKICAgIGVsc2UgZXNwX3JvbV9wcmludGYoIkRJQUcgTU1VX01BUCAweDAwMDAgcmV0dXJuZWQgTlVMTFxuIik7CiAgICBib290bG9hZGVyX211bm1hcChtYXAwKTsKCiAgICBjb25zdCB1aW50OF90ICptYXBfcHQgPSAoY29uc3QgdWludDhfdCAqKWJvb3Rsb2FkZXJfbW1hcCgweDgwMDAsIDB4MTAwKTsKICAgIGlmIChtYXBfcHQpIGR1bXBfaGV4KCJNTVVfTUFQICAweDgwMDAiLCBtYXBfcHQsIDY0KTsKICAgIGVsc2UgZXNwX3JvbV9wcmludGYoIkRJQUcgTU1VX01BUCAweDgwMDAgcmV0dXJuZWQgTlVMTFxuIik7CiAgICBib290bG9hZGVyX211bm1hcChtYXBfcHQpOwp9Cg==''))"
+
+        cd blproj
+
+        printf "%s\n" "CONFIG_IDF_TARGET=\"esp32c3\"" "CONFIG_BOOTLOADER_LOG_LEVEL_DEBUG=y" "CONFIG_BOOTLOADER_LOG_LEVEL=5" "CONFIG_LOG_DEFAULT_LEVEL_DEBUG=y" "CONFIG_LOG_DEFAULT_LEVEL=5" > sdkconfig.defaults
+
+        idf.py set-target esp32c3
+
+        idf.py bootloader
+
+        cp build/bootloader/bootloader.bin ../bootloader_diag.bin'
+    - name: Upload diag bootloader
+      uses: actions/upload-artifact@v4
+      with:
+        name: bootloader-diag
+        path: bootloader_diag.bin
