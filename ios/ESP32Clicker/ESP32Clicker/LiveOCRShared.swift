@@ -32,6 +32,10 @@ struct LiveOCRStatus: Codable {
     var lastHit: String = "尚未命中目标文字"
     var lastAction: String = "等待屏幕帧"
     var updatedAt: TimeInterval = 0
+    var autoClickEffective: Bool? = nil
+    var keywordsEffective: String? = nil
+    var bleDetail: String? = nil
+    var lastSentCmd: String? = nil
 }
 
 // MARK: - 扩展端微型回环 HTTP 服务（127.0.0.1:18765，不依赖 App Groups）

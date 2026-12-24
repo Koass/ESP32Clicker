@@ -16,15 +16,18 @@ final class BLECommandClient: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     private let queue: DispatchQueue
     private let peripheralName: () -> String
     private let onStateChange: (Bool) -> Void
+    private let onDetail: (String) -> Void
 
     private let nusUUID = CBUUID(string: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
     private let rxUUID  = CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
     private let hidUUID = CBUUID(string: "1812")
 
-    init(queue: DispatchQueue, peripheralName: @escaping () -> String, onStateChange: @escaping (Bool) -> Void) {
+    init(queue: DispatchQueue, peripheralName: @escaping () -> String,
+         onStateChange: @escaping (Bool) -> Void, onDetail: @escaping (String) -> Void) {
         self.queue = queue
         self.peripheralName = peripheralName
         self.onStateChange = onStateChange
+        self.onDetail = onDetail
         super.init()
         central = CBCentralManager(delegate: self, queue: queue)
     }
@@ -59,7 +62,9 @@ final class BLECommandClient: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     }
 
     private func connectKnown() {
-        guard central.state == .poweredOn, peripheral == nil else { return }
+        guard peripheral == nil else { return }
+        guard central.state == .poweredOn else { return }
+        onDetail("正在搜索 ESP32-Mouse 蓝牙设备...")
         let targetName = peripheralName()
         let connected = central.retrieveConnectedPeripherals(withServices: [hidUUID])
         if let p = connected.first(where: { ($0.name ?? "") == targetName }) {
@@ -75,6 +80,7 @@ final class BLECommandClient: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     }
 
     private func connect(_ p: CBPeripheral) {
+        onDetail("正在连接 \(p.name ?? "设备") ...")
         if central.isScanning { central.stopScan() }
         peripheral = p
         p.delegate = self
@@ -82,8 +88,16 @@ final class BLECommandClient: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        if central.state == .poweredOn {
+        switch central.state {
+        case .poweredOn:
+            onDetail("扩展蓝牙已就绪，开始查找 ESP32")
             connectKnown()
+        case .unauthorized:
+            onDetail("蓝牙权限未授权：请到 iPhone 设置里允许扩展使用蓝牙")
+        case .poweredOff:
+            onDetail("手机蓝牙处于关闭状态")
+        default:
+            onDetail("扩展蓝牙状态 code=\(central.state.rawValue)")
         }
     }
 
@@ -96,6 +110,7 @@ final class BLECommandClient: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        onDetail("已连上蓝牙链路，正在发现点击服务 NUS...")
         peripheral.delegate = self
         peripheral.discoverServices([nusUUID])
     }
@@ -111,6 +126,7 @@ final class BLECommandClient: NSObject, CBCentralManagerDelegate, CBPeripheralDe
             self.rxChar = nil
             self.awaitingWrite = false
             onStateChange(false)
+            onDetail("与鼠标链路断开，正在自动重连...")
         }
         queue.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.connectKnown() }
     }
@@ -124,6 +140,7 @@ final class BLECommandClient: NSObject, CBCentralManagerDelegate, CBPeripheralDe
         guard let chars = service.characteristics, let rx = chars.first(where: { $0.uuid == rxUUID }) else { return }
         rxChar = rx
         onStateChange(true)
+        onDetail("点击通道已就绪，可随时下发点击指令")
         drain()
     }
 
@@ -151,6 +168,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var bleClient: BLECommandClient?
     private var httpServer: LoopbackHTTPServer?
     private var bleReadyFlag = false
+    private var bleDetailString = "初始化蓝牙中"
+    private var lastSentCmdString = "尚未发送点击指令"
     private var broadcasting = false
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
@@ -172,6 +191,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
                                               onStateChange: { [weak self] ready in
                                                   self?.bleReadyFlag = ready
                                                   self?.status.bleReady = ready
+                                              },
+                                              onDetail: { [weak self] text in
+                                                  self?.bleDetailString = text
+                                                  self?.status.bleDetail = text
                                               })
         }
 
@@ -185,6 +208,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
                     self.status.updatedAt = Date().timeIntervalSince1970
                     self.status.bleReady = self.bleReadyFlag
                     self.status.broadcasting = self.broadcasting
+                    self.status.autoClickEffective = self.config.autoClick
+                    self.status.keywordsEffective = self.config.keywordsText
+                    self.status.bleDetail = self.bleDetailString
+                    self.status.lastSentCmd = self.lastSentCmdString
                     return (try? JSONEncoder().encode(self.status)) ?? Data()
                 }
             }
@@ -353,7 +380,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
                     let yRaw = Int((max(0, min(100, hit.y)) / 100.0 * 32767.0).rounded())
                     let times = max(1, min(20, config.clickTimes))
                     let interval = max(50, min(1000, config.clickIntervalMs))
-                    bleClient?.sendCommand("TAPAT \(xRaw) \(yRaw) \(times) \(interval)")
+                    let cmdText = "TAPAT \(xRaw) \(yRaw) \(times) \(interval)"
+                    bleClient?.sendCommand(cmdText)
+                    lastSentCmdString = cmdText
                     lastAnyClickTime = now
                     status.lastAction = "已发送点击：(\(xRaw),\(yRaw)) x\(times)，蓝牙点击已下发"
                 }
