@@ -1,24 +1,33 @@
 /*
- * ESP32-C3 蓝牙鼠标 + BLE 串口遥控接收器
- * 适配库版本：NimBLE-Arduino 2.6.1（Arduino IDE 库管理器搜索 NimBLE-Arduino，选择 2.6.1 安装）
- * 开发板选择：ESP32C3 Dev Module（ESP32 Arduino Core 2.0.14+ 或 3.x 均可）
+ * ESP32-C3 蓝牙鼠标 + BLE 串口遥控接收器 v2
+ * 适配库版本：NimBLE-Arduino 2.6.1；开发板核心：esp32:esp32@3.1.3
  *
- * 原理：
- *   1) ESP32 作为标准 BLE HID 鼠标（服务 0x1812）被 iOS 系统蓝牙配对连接 -> 系统接管指针点击。
- *   2) 同时开放自定义串口服务 NUS（服务 6E400001...），iOS App（IPA）作为中心设备写入文本指令。
- *   3) 连点循环、延时计时全部在 ESP32 内部非阻塞执行：App 发出指令后即使切后台/退 App 也不影响点击！
+ * v2 新增功能：
+ *   1. 双 HID 鼠标报告：Report ID=1 标准相对鼠标（4字节负载），Report ID=2 绝对坐标鼠标（5字节负载，0~32767 映射全屏比例）。
+ *   2. 自定义点击位置：TAPAT（移动到指定绝对坐标并单击）、MOVEAT（只移动光标到绝对坐标）、
+ *      POSCLICK / AUTOAT（在绝对坐标处循环连点，每次点击都锁定坐标，不怕光标跑偏）、MOVECLICK（相对移动后单击）。
+ *   3. 同步时间点击：TIME 指令对时（内部用 64 位 esp_timer_get_time() 微秒单调时钟保持偏移，零累积漂移）；
+ *      AT 指令在指定 epochMs 准点触发连点，支持附带绝对坐标提前定位光标。
+ *   4. 非阻塞状态机统一执行点击/松开/坐标稳定等待；按键超时自动松开保护；修复 BLE 分片短包被提前截断执行的问题。
  *
- * 无需 App 也能测试：
- *   - 板载 BOOT 键（GPIO9，按下为低电平）：短按 = 左键单击；长按 1.5 秒 = 开关自动连点。
- *   - USB 串口（波特率 115200）：直接输入指令发送，如 TAP、MOVE 0 20、AUTO 100 0、STOP。
+ * 注意：本固件修改了 HID Report Map（新增 Report ID 2）。升级后必须先在 iPhone「设置 → 蓝牙」中
+ *       对 ESP32-Mouse 选择「忽略此设备」，然后重新配对，否则 iOS 会沿用旧的报告描述符缓存导致点击异常。
  *
- * 支持指令（以换行符 \n 结尾，不区分大小写）：
- *   PING                          -> 测试通讯，回复 PONG
- *   TAP                           -> 单击一次左键
- *   MOVE <dx> <dy>                -> 相对移动光标（范围 -127~127，超出会自动分段执行）
- *   AUTO <间隔ms> <次数>          -> 立即开始连点；次数填 0 表示无限循环，直到收到 STOP
- *   DELAY <延时ms> <间隔ms> <次数> -> 延时后开始连点（延时期间可切换到其他 App）
- *   STOP                          -> 立即停止连点并松开鼠标按键
+ * 支持指令（以 \n 结尾，不区分大小写）：
+ *   PING                                  -> PONG HID-MOUSE READY
+ *   TAP                                   -> 当前光标位置单击一次（相对鼠标）
+ *   MOVE <dx> <dy>                        -> 相对移动光标（自动分段）
+ *   MOVECLICK <dx> <dy>                   -> 相对移动 dx,dy 后单击一次
+ *   MOVEAT <x> <y>                        -> 绝对移动光标到 x,y（范围 0~32767，代表全屏 0%~100%）
+ *   TAPAT <x> <y>                         -> 绝对移动到 x,y 并单击一次（可选第 3 参数 times 连点次数）
+ *   AUTOAT <x> <y> <intervalMs> <times>   -> 在绝对坐标 x,y 处循环连点（times=0 无限）
+ *   AUTO <intervalMs> <times>             -> 当前位置连点（times=0 无限）
+ *   DELAY <delayMs> <intervalMs> <times>  -> 延时后当前位置连点
+ *   TIME <epochMs>                        -> 同步 Unix 时间（毫秒），内部用微秒单调时钟维持
+ *   NOW                                   -> 查询 ESP32 当前时钟，回复 OK NOW <epochMs> <syncedFlag>
+ *   AT <targetEpochMs> <intervalMs> <times> [absX absY]
+ *                                         -> 在目标 Unix 时间(ms)准点开始连点，可选附带绝对坐标
+ *   STOP                                  -> 停止所有连点/定时任务并松开鼠标按键
  */
 
 #include <Arduino.h>
@@ -32,15 +41,15 @@
 #define DEVICE_NAME   "ESP32-Mouse"
 #define BOOT_PIN      9
 
-// Nordic UART Service (NUS) UUID —— 供 iOS App 收发指令使用
 #define NUS_SERVICE_UUID "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
-#define NUS_RX_UUID      "6E400002-B5A3-F393-E0A9-E50E24DCCA9E" // 手机写入 -> ESP32 接收
-#define NUS_TX_UUID      "6E400003-B5A3-F393-E0A9-E50E24DCCA9E" // ESP32 通知 -> 手机接收
+#define NUS_RX_UUID      "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
+#define NUS_TX_UUID      "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
 
-// 标准鼠标报告描述符：Report ID = 1，3 键 + 5bit 填充 + X(int8) + Y(int8) + 滚轮(int8)
-// 注意：通过 GATT 发送的特征值只包含 4 字节负载 [buttons, dx, dy, wheel]，
-// 不包含 Report ID！Report ID 已由 0x2908 描述符声明（NimBLEHIDDevice 自动处理）。
+#define ABS_MAX 32767
+
+// 两个独立的 Application Collection：Report ID=1 相对鼠标，Report ID=2 绝对鼠标
 uint8_t mouseReportMap[] = {
+    // ---- Report ID 1: 标准相对鼠标 ----
     0x05, 0x01,       // Usage Page (Generic Desktop)
     0x09, 0x02,       // Usage (Mouse)
     0xA1, 0x01,       // Collection (Application)
@@ -54,10 +63,10 @@ uint8_t mouseReportMap[] = {
     0x25, 0x01,       //     Logical Maximum (1)
     0x95, 0x03,       //     Report Count (3)
     0x75, 0x01,       //     Report Size (1)
-    0x81, 0x02,       //     Input (Data, Var, Abs) -> 3 个按键位
+    0x81, 0x02,       //     Input (Data, Var, Abs)
     0x95, 0x01,       //     Report Count (1)
     0x75, 0x05,       //     Report Size (5)
-    0x81, 0x03,       //     Input (Cnst, Var, Abs) -> 5 位填充
+    0x81, 0x03,       //     Input (Cnst, Var, Abs)
     0x05, 0x01,       //     Usage Page (Generic Desktop)
     0x09, 0x30,       //     Usage (X)
     0x09, 0x31,       //     Usage (Y)
@@ -65,114 +74,149 @@ uint8_t mouseReportMap[] = {
     0x15, 0x81,       //     Logical Minimum (-127)
     0x25, 0x7F,       //     Logical Maximum (127)
     0x75, 0x08,       //     Report Size (8)
-    0x95, 0x03,       //     Report Count (3) -> X, Y, Wheel
-    0x81, 0x06,       //     Input (Data, Var, Rel) -> 相对位移
+    0x95, 0x03,       //     Report Count (3)
+    0x81, 0x06,       //     Input (Data, Var, Rel)
+    0xC0,             //   End Collection
+    0xC0,             // End Collection
+
+    // ---- Report ID 2: 绝对坐标鼠标 (X/Y 0~32767 映射屏幕比例) ----
+    0x05, 0x01,       // Usage Page (Generic Desktop)
+    0x09, 0x02,       // Usage (Mouse)
+    0xA1, 0x01,       // Collection (Application)
+    0x85, 0x02,       //   Report ID (2)
+    0x09, 0x01,       //   Usage (Pointer)
+    0xA1, 0x00,       //   Collection (Physical)
+    0x05, 0x09,       //     Usage Page (Button)
+    0x19, 0x01,       //     Usage Minimum (1)
+    0x29, 0x03,       //     Usage Maximum (3)
+    0x15, 0x00,       //     Logical Minimum (0)
+    0x25, 0x01,       //     Logical Maximum (1)
+    0x95, 0x03,       //     Report Count (3)
+    0x75, 0x01,       //     Report Size (1)
+    0x81, 0x02,       //     Input (Data, Var, Abs) -> 按键
+    0x95, 0x01,       //     Report Count (1)
+    0x75, 0x05,       //     Report Size (5)
+    0x81, 0x03,       //     Input (Cnst, Var, Abs) -> 5bit 填充
+    0x05, 0x01,       //     Usage Page (Generic Desktop)
+    0x09, 0x30,       //     Usage (X)
+    0x09, 0x31,       //     Usage (Y)
+    0x15, 0x00,       //     Logical Minimum (0)
+    0x26, 0xFF, 0x7F, //     Logical Maximum (32767)
+    0x35, 0x00,       //     Physical Minimum (0)
+    0x46, 0xFF, 0x7F, //     Physical Maximum (32767)
+    0x75, 0x10,       //     Report Size (16)
+    0x95, 0x02,       //     Report Count (2) -> X, Y
+    0x81, 0x02,       //     Input (Data, Var, Abs) -> 绝对坐标
     0xC0,             //   End Collection
     0xC0              // End Collection
 };
 
-struct ClickJob {
-  bool active = false;
-  bool pressed = false;
-  uint32_t nextActionMs = 0;   // 下一个动作时间点（millis）
-  uint32_t intervalMs = 100;   // 两次点击的间隔
-  uint32_t holdMs = 30;        // 按下保持时长
-  int32_t remaining = 0;       // 剩余次数，-1 表示无限
+// 非阻塞点击状态机相位
+enum ClickPhase : uint8_t {
+  PH_IDLE = 0,
+  PH_WAIT_START,     // 等待启动时刻（或延时结束）
+  PH_ABS_SETTLE,     // 已发送绝对移动，等待精确按压时刻
+  PH_RELEASE         // 已按下，等待松开
 };
 
-NimBLECharacteristic* g_inputMouse = nullptr;
-NimBLECharacteristic* g_nusTx      = nullptr;
+struct ClickJob {
+  bool active = false;
+  ClickPhase phase = PH_IDLE;
+  bool useAbsPos = false;       // 是否使用绝对坐标（false 则用相对鼠标在当前光标位置点）
+  bool moveEach = false;        // 是否每次后续点击前重新发送绝对坐标锁定光标
+  bool needMove = false;        // 下一次按下前是否需要先执行一次绝对移动
+  uint16_t absX = 16384;
+  uint16_t absY = 16384;
+  uint32_t intervalMs = 100;
+  uint32_t holdMs = 28;
+  int32_t remaining = -1;       // -1 无限
+  uint64_t nextActionUs = 0;    // 当前相位截止时刻（本地 esp_timer_get_time 时基）
+  uint64_t nextPressUs = 0;     // 下一次按键按下的精确微秒时刻（固定步长推进，零累积漂移）
+};
+
+NimBLECharacteristic* g_inputMouse    = nullptr; // Report ID 1
+NimBLECharacteristic* g_inputAbsMouse = nullptr; // Report ID 2
+NimBLECharacteristic* g_nusTx         = nullptr;
+
 ClickJob g_job;
+
+// 时钟同步：本地 esp_timer_get_time() 对应的真实 Unix 微秒时间 = localUs + g_clockOffsetUs
+int64_t  g_clockOffsetUs  = 0;
+bool     g_clockSynced    = false;
+uint32_t g_lastClockSyncMs = 0;
 
 uint32_t g_lastIntervalMs = 100;
 int32_t  g_lastTimes      = 0;
-String   g_rxBuffer;
 
-// 物理按键状态
+// 跟踪按键按下状态与所属鼠标通道（1=相对, 2=绝对），用于安全松开和超时保护
+uint8_t  g_heldChannel  = 0;
+uint32_t g_heldSinceMs  = 0;
+uint16_t g_absCurX      = 16384;
+uint16_t g_absCurY      = 16384;
+
+// 串口 / NUS 行缓冲
+String   g_rxBuffer;
+uint32_t g_lastRxByteMs = 0;
+String   g_serialLine;
+
 bool     g_btnLastState   = HIGH;
 uint32_t g_btnPressStart  = 0;
 bool     g_btnLongFired   = false;
 
-// 串口行缓冲
-String   g_serialLine;
-
-// 函数前置声明（避免 .ino 自动原型生成对自定义结构体的干扰）
 void notifyText(const String& msg);
-void sendMouseReport(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel);
-void tapOnce();
+void sendRelReport(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel);
+void sendAbsReport(uint8_t buttons, uint16_t x, uint16_t y);
+void releaseAllButtons();
 void stopJob(bool sendAck);
-void startJob(uint32_t delayMs, uint32_t intervalMs, int32_t times);
-void handleCommand(String cmd);
-void updateClickJob();
-void handleBootButton();
-
-static inline bool timeReached(uint32_t now, uint32_t target) {
-  return (int32_t)(now - target) >= 0;
-}
-
-void notifyText(const String& msg) {
-  String logLine = "[ESP32] ";
-  logLine += msg;
-  Serial.println(logLine);
-  if (g_nusTx != nullptr) {
-    String out = msg + "\n";
-    g_nusTx->setValue((const uint8_t*)out.c_str(), out.length());
-    g_nusTx->notify();
-  }
-}
-
-// HID GATT 报告：payload 只有 4 字节 [buttons, dx, dy, wheel]，首字节不要加 Report ID
-void sendMouseReport(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel) {
-  if (g_inputMouse == nullptr) return;
-  uint8_t report[4] = { buttons, (uint8_t)dx, (uint8_t)dy, (uint8_t)wheel };
-  g_inputMouse->setValue(report, sizeof(report));
-  g_inputMouse->notify();
-}
-
-void tapOnce() {
-  sendMouseReport(0x01, 0, 0, 0);
-  delay(28); // 阻塞极短时间保证按下状态被主机识别
-  sendMouseReport(0x00, 0, 0, 0);
-}
-
-void stopJob(bool sendAck) {
-  bool wasActive = g_job.active || g_job.pressed;
-  if (g_job.pressed) {
-    sendMouseReport(0x00, 0, 0, 0); // 关键：停止时若处于按下状态必须补发松开，防止鼠标卡住
-  }
-  g_job.active = false;
-  g_job.pressed = false;
-  g_job.remaining = 0;
-  if (sendAck || wasActive) {
-    notifyText("OK STOP");
-  }
-}
-
-void startJob(uint32_t delayMs, uint32_t intervalMs, int32_t times) {
+void startJob(uint64_t delayUs, uint32_t intervalMs, int32_t times, bool useAbs, uint16_t ax, uint16_t ay, bool moveEach) {
   stopJob(false);
-  if (intervalMs < 30) intervalMs = 30; // 下限保护，防止过快点不动或丢包
+  if (intervalMs < 30) intervalMs = 30;
   g_job.active = true;
-  g_job.pressed = false;
+  g_job.phase = PH_WAIT_START;
+  g_job.useAbsPos = useAbs;
+  g_job.moveEach = moveEach;
+  g_job.needMove = false;
+  g_job.absX = (ax > ABS_MAX) ? ABS_MAX : ax;
+  g_job.absY = (ay > ABS_MAX) ? ABS_MAX : ay;
   g_job.intervalMs = intervalMs;
-  g_job.holdMs = (intervalMs / 3 < 40) ? (intervalMs / 3) : 40;
-  if (g_job.holdMs < 10) g_job.holdMs = 10;
+  g_job.holdMs = (intervalMs / 3 < 28) ? ((intervalMs / 3 < 10) ? 10 : (intervalMs / 3)) : 28;
   g_job.remaining = (times <= 0) ? -1 : times;
-  g_job.nextActionMs = millis() + delayMs;
+
+  uint64_t nowUs = localNowUs();
+  if (useAbs) {
+    // 立即预先把光标绝对移动到目标位置（buttons=0），让光标在首次按下前就位
+    sendAbsReport(0x00, g_job.absX, g_job.absY);
+    // 首次按下至少留出 55ms 稳定时间；AT 定时延时大于 55ms 时严格按 delayUs 到点按下
+    uint64_t firstDelayUs = (delayUs > 55000ULL) ? delayUs : 55000ULL;
+    g_job.nextPressUs = nowUs + firstDelayUs;
+  } else {
+    g_job.nextPressUs = nowUs + delayUs;
+  }
+  g_job.nextActionUs = g_job.nextPressUs;
 
   g_lastIntervalMs = intervalMs;
   g_lastTimes = times;
+}
 
-  if (delayMs > 0) {
-    String ack = "OK DELAY ";
-    ack += String(delayMs);
-    ack += "ms -> ";
-    ack += String(intervalMs);
-    ack += "ms x ";
-    ack += String(times);
-    notifyText(ack);
-  } else {
-    notifyText("OK AUTO started");
+// 简单安全的数值分割解析
+static int splitTokens(const String& s, String* out, int maxTokens) {
+  int count = 0;
+  int i = 0, n = s.length();
+  while (i < n) {
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+    if (i >= n) break;
+    int start = i;
+    while (i < n && s[i] != ' ' && s[i] != '\t') i++;
+    if (count < maxTokens) out[count++] = s.substring(start, i);
   }
+  return count;
+}
+
+void tapRelativeImmediate() {
+  stopJob(false);
+  sendRelReport(0x01, 0, 0, 0);
+  delay(28);
+  sendRelReport(0x00, 0, 0, 0);
 }
 
 void handleCommand(String cmd) {
@@ -181,47 +225,170 @@ void handleCommand(String cmd) {
   cmd.toUpperCase();
   Serial.println("[CMD] " + cmd);
 
+  String tk[8];
+  int n = splitTokens(cmd, tk, 8);
+
   if (cmd == "PING") {
     notifyText("PONG HID-MOUSE READY");
   } else if (cmd == "STOP") {
     stopJob(true);
   } else if (cmd == "TAP") {
-    stopJob(false);
-    tapOnce();
+    tapRelativeImmediate();
     notifyText("OK TAP");
+  } else if (cmd.startsWith("MOVECLICK")) {
+    long dx = 0, dy = 0;
+    if (n >= 3 && sscanf(cmd.c_str(), "MOVECLICK %ld %ld", &dx, &dy) == 2) {
+      stopJob(false);
+      if (dx < -3000) dx = -3000; if (dx > 3000) dx = 3000;
+      if (dy < -3000) dy = -3000; if (dy > 3000) dy = 3000;
+      while (dx != 0 || dy != 0) {
+        int sx = constrain(dx, -127L, 127L);
+        int sy = constrain(dy, -127L, 127L);
+        sendRelReport(0x00, (int8_t)sx, (int8_t)sy, 0);
+        delay(6);
+        dx -= sx;
+        dy -= sy;
+      }
+      sendRelReport(0x00, 0, 0, 0);
+      delay(35);
+      sendRelReport(0x01, 0, 0, 0);
+      delay(28);
+      sendRelReport(0x00, 0, 0, 0);
+      notifyText("OK MOVECLICK");
+    } else {
+      notifyText("ERR usage: MOVECLICK dx dy");
+    }
+  } else if (cmd.startsWith("MOVEAT")) {
+    long ax = 0, ay = 0;
+    if (n >= 3 && sscanf(cmd.c_str(), "MOVEAT %ld %ld", &ax, &ay) == 2) {
+      stopJob(false);
+      ax = constrain(ax, 0L, (long)ABS_MAX);
+      ay = constrain(ay, 0L, (long)ABS_MAX);
+      sendAbsReport(0x00, (uint16_t)ax, (uint16_t)ay);
+      notifyText("OK MOVEAT");
+    } else {
+      notifyText("ERR usage: MOVEAT x y (0~32767)");
+    }
+  } else if (cmd.startsWith("TAPAT")) {
+    long ax = 0, ay = 0, times = 1, intervalMs = 120;
+    if (n >= 3 && sscanf(cmd.c_str(), "TAPAT %ld %ld", &ax, &ay) == 2) {
+      if (n >= 4) times = atol(tk[3].c_str());
+      if (n >= 5) intervalMs = atol(tk[4].c_str());
+      ax = constrain(ax, 0L, (long)ABS_MAX);
+      ay = constrain(ay, 0L, (long)ABS_MAX);
+      // 1 次或多次点击都交给非阻塞状态机：先预定位 -> 稳定 55ms -> 按下 -> 松开
+      startJob(0, (uint32_t)intervalMs, (int32_t)times, true, (uint16_t)ax, (uint16_t)ay, (times > 1));
+      notifyText("OK TAPAT");
+    } else {
+      notifyText("ERR usage: TAPAT x y [times] [intervalMs]");
+    }
+  } else if (cmd.startsWith("AUTOAT")) {
+    long ax = 0, ay = 0, intervalMs = 100, times = 0;
+    if (n >= 5 && sscanf(cmd.c_str(), "AUTOAT %ld %ld %ld %ld", &ax, &ay, &intervalMs, &times) == 4) {
+      ax = constrain(ax, 0L, (long)ABS_MAX);
+      ay = constrain(ay, 0L, (long)ABS_MAX);
+      startJob(0, (uint32_t)intervalMs, (int32_t)times, true, (uint16_t)ax, (uint16_t)ay, true);
+      notifyText("OK AUTOAT");
+    } else {
+      notifyText("ERR usage: AUTOAT x y intervalMs times");
+    }
   } else if (cmd.startsWith("MOVE ")) {
     int dx = 0, dy = 0;
     if (sscanf(cmd.c_str(), "MOVE %d %d", &dx, &dy) == 2) {
       stopJob(false);
-      // 大于 127 的位移自动分段发送
       while (dx != 0 || dy != 0) {
         int stepX = constrain(dx, -127, 127);
         int stepY = constrain(dy, -127, 127);
-        sendMouseReport(0x00, (int8_t)stepX, (int8_t)stepY, 0);
+        sendRelReport(0x00, (int8_t)stepX, (int8_t)stepY, 0);
         delay(8);
         dx -= stepX;
         dy -= stepY;
       }
-      sendMouseReport(0x00, 0, 0, 0);
+      sendRelReport(0x00, 0, 0, 0);
       notifyText("OK MOVE");
     } else {
       notifyText("ERR usage: MOVE dx dy");
     }
   } else if (cmd.startsWith("AUTO ")) {
-    long interval = 100;
-    long times = 0;
+    long interval = 100, times = 0;
     if (sscanf(cmd.c_str(), "AUTO %ld %ld", &interval, &times) >= 1) {
-      startJob(0, (uint32_t)interval, (int32_t)times);
+      startJob(0, (uint32_t)interval, (int32_t)times, false, 0, 0, false);
+      notifyText("OK AUTO started");
     } else {
       notifyText("ERR usage: AUTO intervalMs times");
     }
   } else if (cmd.startsWith("DELAY ")) {
     long delayMs = 0, interval = 100, times = 0;
     if (sscanf(cmd.c_str(), "DELAY %ld %ld %ld", &delayMs, &interval, &times) == 3) {
-      uint32_t safeDelay = (delayMs > 0) ? (uint32_t)delayMs : 0; // NimBLE 头文件会 #undef max，这里用三元表达式
-      startJob(safeDelay, (uint32_t)interval, (int32_t)times);
+      uint64_t dUs = (delayMs > 0) ? ((uint64_t)delayMs * 1000ULL) : 0ULL;
+      startJob(dUs, (uint32_t)interval, (int32_t)times, false, 0, 0, false);
+      String ack = "OK DELAY ";
+      ack += String(delayMs);
+      ack += "ms -> ";
+      ack += String(interval);
+      ack += "ms x ";
+      ack += String(times);
+      notifyText(ack);
     } else {
       notifyText("ERR usage: DELAY delayMs intervalMs times");
+    }
+  } else if (cmd.startsWith("TIME ")) {
+    if (n >= 2) {
+      int64_t epochMs = (int64_t)strtoll(tk[1].c_str(), nullptr, 10);
+      if (epochMs > 1600000000000LL && epochMs < 4102444800000LL) {
+        // 先停掉依赖旧时钟偏移的任务？不停止（指令本身应在对时后下发）
+        g_clockOffsetUs = (epochMs * 1000LL) - (int64_t)localNowUs();
+        g_clockSynced = true;
+        g_lastClockSyncMs = millis();
+        notifyText("OK TIME synced");
+      } else {
+        notifyText("ERR invalid epochMs");
+      }
+    } else {
+      notifyText("ERR usage: TIME epochMs");
+    }
+  } else if (cmd == "NOW") {
+    String s = "OK NOW ";
+    char numBuf[24]; snprintf(numBuf, sizeof(numBuf), "%lld", (long long)(epochNowUs() / 1000LL)); s += numBuf;
+    s += " ";
+    s += (g_clockSynced ? "1" : "0");
+    notifyText(s);
+  } else if (cmd.startsWith("AT ")) {
+    // AT <targetEpochMs> <intervalMs> <times> [absX absY]
+    if (n >= 4) {
+      int64_t targetMs = (int64_t)strtoll(tk[1].c_str(), nullptr, 10);
+      long intervalMs = atol(tk[2].c_str());
+      long times = atol(tk[3].c_str());
+      if (!g_clockSynced) {
+        notifyText("ERR clock not synced (send TIME first)");
+        return;
+      }
+      int64_t nowMs = (int64_t)(epochNowUs() / 1000LL);
+      int64_t diffMs = targetMs - nowMs;
+      if (diffMs < -2000) {
+        notifyText("ERR target time already passed");
+        return;
+      }
+      if (diffMs < 0) diffMs = 0;
+      if (intervalMs < 30) intervalMs = 30;
+      bool hasPos = false;
+      uint16_t ax = 0, ay = 0;
+      if (n >= 6) {
+        long tx = atol(tk[4].c_str());
+        long ty = atol(tk[5].c_str());
+        ax = (uint16_t)constrain(tx, 0L, (long)ABS_MAX);
+        ay = (uint16_t)constrain(ty, 0L, (long)ABS_MAX);
+        hasPos = true;
+      }
+      // AT 连点开启后每次循环锁定绝对坐标（moveBeforeEach = true），短间隔下由首次提前就位保证首轮精度
+      startJob((uint64_t)diffMs * 1000ULL, (uint32_t)intervalMs, (int32_t)times, hasPos, ax, ay, false);
+      String ack = "OK AT in ";
+      char diffBuf[24]; snprintf(diffBuf, sizeof(diffBuf), "%lld", (long long)diffMs); ack += diffBuf;
+      ack += "ms x ";
+      ack += String(times);
+      notifyText(ack);
+    } else {
+      notifyText("ERR usage: AT targetEpochMs intervalMs times [x y]");
     }
   } else {
     notifyText("ERR unknown cmd");
@@ -229,34 +396,79 @@ void handleCommand(String cmd) {
 }
 
 void updateClickJob() {
-  if (!g_job.active) return;
-  uint32_t now = millis();
-  if (!timeReached(now, g_job.nextActionMs)) return;
+  // 按键超时安全保护：任何按键按下超过 5 秒强制松开，防止丢包导致屏幕卡死
+  if (g_heldChannel != 0 && (millis() - g_heldSinceMs > 5000)) {
+    releaseAllButtons();
+  }
 
-  if (!g_job.pressed) {
-    // 执行按下
-    sendMouseReport(0x01, 0, 0, 0);
-    g_job.pressed = true;
-    g_job.nextActionMs = now + g_job.holdMs;
-  } else {
-    // 执行松开
-    sendMouseReport(0x00, 0, 0, 0);
-    g_job.pressed = false;
-    if (g_job.remaining > 0) {
-      g_job.remaining--;
-      if (g_job.remaining == 0) {
-        g_job.active = false;
-        notifyText("STATE IDLE finished");
-        return;
+  if (!g_job.active) return;
+  uint64_t nowUs = localNowUs();
+
+  switch (g_job.phase) {
+    case PH_WAIT_START: {
+      if (g_job.needMove) {
+        // 需要在精确按压时刻前 50ms 发送绝对移动帧，保证下一次按压准点
+        uint64_t moveAtUs = (g_job.nextPressUs > 50000ULL) ? (g_job.nextPressUs - 50000ULL) : nowUs;
+        if ((int64_t)(nowUs - moveAtUs) < 0) return;
+        sendAbsReport(0x00, g_job.absX, g_job.absY);
+        uint64_t remainToPressUs = (g_job.nextPressUs > nowUs) ? (g_job.nextPressUs - nowUs) : 0;
+        g_job.phase = PH_ABS_SETTLE;
+        g_job.nextActionUs = nowUs + remainToPressUs;
+      } else {
+        if ((int64_t)(nowUs - g_job.nextPressUs) < 0) return;
+        if (g_job.useAbsPos) sendAbsReport(0x01, g_job.absX, g_job.absY);
+        else sendRelReport(0x01, 0, 0, 0);
+        g_job.phase = PH_RELEASE;
+        g_job.nextActionUs = nowUs + (uint64_t)g_job.holdMs * 1000ULL;
       }
+      break;
     }
-    uint32_t gap = (g_job.intervalMs > g_job.holdMs) ? (g_job.intervalMs - g_job.holdMs) : 10;
-    g_job.nextActionMs = now + gap;
+
+    case PH_ABS_SETTLE: {
+      // 到达精确按压时刻，才发送按下帧（iOS 对按键变化帧忽略 X/Y，因此移动早已发出）
+      if ((int64_t)(nowUs - g_job.nextActionUs) < 0) return;
+      sendAbsReport(0x01, g_job.absX, g_job.absY);
+      g_job.phase = PH_RELEASE;
+      g_job.nextActionUs = nowUs + (uint64_t)g_job.holdMs * 1000ULL;
+      break;
+    }
+
+    case PH_RELEASE: {
+      if ((int64_t)(nowUs - g_job.nextActionUs) < 0) return;
+      if (g_job.useAbsPos) sendAbsReport(0x00, g_job.absX, g_job.absY);
+      else sendRelReport(0x00, 0, 0, 0);
+
+      if (g_job.remaining > 0) {
+        g_job.remaining--;
+        if (g_job.remaining == 0) {
+          g_job.active = false;
+          g_job.phase = PH_IDLE;
+          g_heldChannel = 0;
+          notifyText("STATE IDLE finished");
+          return;
+        }
+      }
+
+      // 绝对步长推进下一次按压时间，消除任何循环调度累积误差
+      uint64_t intervalUs = (uint64_t)g_job.intervalMs * 1000ULL;
+      g_job.nextPressUs += intervalUs;
+      if ((int64_t)(nowUs - g_job.nextPressUs) > 5000LL) {
+        g_job.nextPressUs = nowUs + 2000ULL; // 落后过多时立即对齐当前时间，避免连发
+      }
+      g_job.needMove = (g_job.useAbsPos && g_job.moveEach && g_job.intervalMs >= 90);
+      g_job.phase = PH_WAIT_START;
+      g_job.nextActionUs = g_job.nextPressUs;
+      break;
+    }
+
+    default:
+      g_job.active = false;
+      break;
   }
 }
 
 void handleBootButton() {
-  bool state = digitalRead(BOOT_PIN); // 按下为 LOW
+  bool state = digitalRead(BOOT_PIN);
   uint32_t now = millis();
 
   if (g_btnLastState == HIGH && state == LOW) {
@@ -267,12 +479,12 @@ void handleBootButton() {
     if (g_job.active) {
       stopJob(true);
     } else {
-      startJob(0, g_lastIntervalMs, g_lastTimes);
+      startJob(0, g_lastIntervalMs, g_lastTimes, false, 0, 0, false);
+      notifyText("OK AUTO (BOOT key)");
     }
   } else if (g_btnLastState == LOW && state == HIGH) {
     if (!g_btnLongFired && (now - g_btnPressStart < 1500)) {
-      tapOnce();
-      notifyText("OK TAP (BOOT key)");
+      tapRelativeImmediate();
     }
   }
   g_btnLastState = state;
@@ -281,8 +493,6 @@ void handleBootButton() {
 class ServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
     Serial.println("[BLE] 有设备连接");
-    // 保持广播，使手机即使已被系统作为鼠标连接，App 仍能发现并连接 NUS 通道；
-    // 同时支持第二台手机作为遥控器接入（双机模式）。
     if (pServer->getConnectedCount() < 3) {
       NimBLEDevice::startAdvertising();
     }
@@ -291,7 +501,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
   void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
     Serial.printf("[BLE] 断开连接，剩余连接数: %d\n", pServer->getConnectedCount());
     if (pServer->getConnectedCount() == 0) {
-      stopJob(false); // 没有连接时安全停止连点并松开按键
+      stopJob(false);
       g_rxBuffer = "";
       NimBLEDevice::startAdvertising();
     }
@@ -304,22 +514,17 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
     if (val.length() == 0) return;
     String text((const char*)val.data(), (unsigned int)val.length());
     g_rxBuffer += text;
+    g_lastRxByteMs = millis();
 
     int idx;
     while ((idx = g_rxBuffer.indexOf('\n')) != -1 || (idx = g_rxBuffer.indexOf('\r')) != -1) {
       String line = g_rxBuffer.substring(0, idx);
       g_rxBuffer = g_rxBuffer.substring(idx + 1);
-      handleCommand(line);
+      line.trim();
+      if (line.length() > 0) handleCommand(line);
     }
-    // 未带换行符的短指令（长度 < 64 字节）立即作为完整指令执行，方便 nRF Connect 等工具调试
-    if (g_rxBuffer.length() > 0 && g_rxBuffer.length() < 64 && val.length() < 20) {
-      String line = g_rxBuffer;
+    if (g_rxBuffer.length() > 200) {
       g_rxBuffer = "";
-      handleCommand(line);
-    } else if (g_rxBuffer.length() >= 128) {
-      String line = g_rxBuffer;
-      g_rxBuffer = "";
-      handleCommand(line);
     }
   }
 };
@@ -329,52 +534,53 @@ void setup() {
   delay(200);
   pinMode(BOOT_PIN, INPUT_PULLUP);
 
-  Serial.println("=== ESP32-C3 HID Clicker 启动 ===");
+  Serial.println("=== ESP32-C3 HID Clicker v2 启动 ===");
 
   NimBLEDevice::init(DEVICE_NAME);
-  // bonding=true 绑定配对（重连不用重配），mitm=false 免输密码，sc=true LE Secure Connections
   NimBLEDevice::setSecurityAuth(true, false, true);
-  // IO 能力与密钥分发默认即为 NO_INPUT_OUTPUT / ENC，NimBLE 2.6 自动持久化到 NVS
 
   NimBLEServer* pServer = NimBLEDevice::createServer();
   pServer->setCallbacks(new ServerCallbacks(), true);
 
-  // 1) 构建 HID 鼠标服务（系统级鼠标，由 iOS 蓝牙栈直接接管）
   NimBLEHIDDevice* hid = new NimBLEHIDDevice(pServer);
-  hid->setHidInfo(0x00, 0x02); // country=0, flags=0x02 (Normally Connectable)
+  hid->setHidInfo(0x00, 0x02);
   hid->setManufacturer("Espressif");
-  hid->setPnp(0x02, 0xE502, 0xA111, 0x0100);
+  hid->setPnp(0x02, 0xE502, 0xA111, 0x0200);
   hid->setBatteryLevel(100);
   hid->setReportMap(mouseReportMap, sizeof(mouseReportMap));
-  g_inputMouse = hid->getInputReport(1); // Report ID = 1，自带加密属性触发系统配对
+  g_inputMouse    = hid->getInputReport(1); // 相对鼠标：4 字节负载
+  g_inputAbsMouse = hid->getInputReport(2); // 绝对鼠标：5 字节负载
 
-  // 2) 构建自定义串口服务 NUS（不加密！避免 App 连接触发配对弹窗）
   NimBLEService* nusService = pServer->createService(NUS_SERVICE_UUID);
   NimBLECharacteristic* nusRx = nusService->createCharacteristic(
       NUS_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
-  nusRx->setCallbacks(new RxCallbacks()); // NimBLECharacteristic::setCallbacks 只需 1 个参数
-
+  nusRx->setCallbacks(new RxCallbacks());
   g_nusTx = nusService->createCharacteristic(NUS_TX_UUID, NIMBLE_PROPERTY::NOTIFY);
 
-  // NimBLE 2.6 由 server->start() 统一启动所有服务（不再需要 hid->startServices()）
   pServer->start();
 
-  // 3) 广播配置：主广播包约 24 字节（Flags + Appearance + 0x1812 + 设备名），符合 31 字节限制
   auto pAdv = NimBLEDevice::getAdvertising();
   pAdv->addServiceUUID(hid->getHidService()->getUUID());
-  pAdv->setAppearance(HID_MOUSE); // 0x03C2 鼠标外观图标
+  pAdv->setAppearance(HID_MOUSE);
   pAdv->setName(DEVICE_NAME);
   pAdv->start();
 
   Serial.println("广播已开启：设备名 ESP32-Mouse");
-  Serial.println("可直接在串口输入指令测试：TAP / MOVE 10 0 / AUTO 100 0 / DELAY 3000 100 20 / STOP");
+  Serial.println("新功能指令：MOVEAT / TAPAT / AUTOAT / MOVECLICK / TIME / NOW / AT");
 }
 
 void loop() {
   updateClickJob();
   handleBootButton();
 
-  // 同时支持 USB 串口输入指令（方便接电脑调试）
+  // 兼容不带换行符的外部调试工具（如 nRF Connect）：字节停止到达 150ms 后把残余缓冲作为一条指令处理
+  if (g_rxBuffer.length() > 0 && (millis() - g_lastRxByteMs > 150)) {
+    String line = g_rxBuffer;
+    g_rxBuffer = "";
+    line.trim();
+    if (line.length() > 0) handleCommand(line);
+  }
+
   while (Serial.available()) {
     char c = (char)Serial.read();
     if (c == '\n' || c == '\r') {
@@ -384,9 +590,9 @@ void loop() {
       }
     } else {
       g_serialLine += c;
-      if (g_serialLine.length() > 120) g_serialLine = "";
+      if (g_serialLine.length() > 150) g_serialLine = "";
     }
   }
 
-  delay(2); // 小延时降低空转功耗，2ms 粒度不影响 30ms 以上的点击间隔
+  delay(1); // 1ms 轮询粒度，配合 64 位微秒时间戳保证准点触发误差在毫秒级内
 }
