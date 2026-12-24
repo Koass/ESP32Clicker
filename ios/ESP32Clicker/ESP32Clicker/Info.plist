@@ -35,6 +35,7 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>
+		<string>audio</string>
 	</array>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>用于选择屏幕截图以识别其中的文字位置</string>

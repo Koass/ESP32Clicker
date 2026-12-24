@@ -36,6 +36,7 @@ final class BLEController: NSObject, ObservableObject {
     @Published var isScheduledWaiting = false
     @Published var connectedDeviceName = ""
     @Published var lastReply = "暂无"
+    @Published var lastSentCommand = "尚未发送"
     @Published var pairingErrorHint = false
     @Published var discoveredDevices: [DiscoveredDevice] = []
     @Published var logs: [LogItem] = []
@@ -436,6 +437,7 @@ final class BLEController: NSObject, ObservableObject {
                 peripheral.writeValue(data, for: rx, type: .withoutResponse)
                 noteCommandWritten(cmd)
                 pendingCommands.removeFirst()
+                lastSentCommand = cmd
                 appendLog("→ \(cmd)")
             } else {
                 guard !awaitingWriteResponse else { return }
@@ -443,6 +445,7 @@ final class BLEController: NSObject, ObservableObject {
                 peripheral.writeValue(data, for: rx, type: .withResponse)
                 noteCommandWritten(cmd)
                 pendingCommands.removeFirst()
+                lastSentCommand = cmd
                 appendLog("→ \(cmd)")
                 return
             }

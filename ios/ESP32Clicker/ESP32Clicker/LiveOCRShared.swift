@@ -172,9 +172,9 @@ final class LoopbackHTTPServer {
 // MARK: - 主 App 端回环客户端（用原始 TCP 发送 HTTP，不受 ATS 限制）
 
 enum LoopbackHTTPClient {
-    static func request(method: String, path: String? = nil, body: Data? = nil, completion: @escaping (Data?) -> Void) {
+    static func request(method: String, port: UInt16 = 18765, path: String? = nil, body: Data? = nil, completion: @escaping (Data?) -> Void) {
         let q = DispatchQueue(label: "loopback.http.client")
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host("127.0.0.1"), port: NWEndpoint.Port(rawValue: 18765)!)
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host("127.0.0.1"), port: NWEndpoint.Port(rawValue: port)!)
         let conn = NWConnection(to: endpoint, using: .tcp)
         let lock = NSLock()
         var finished = false
@@ -253,4 +253,87 @@ enum LoopbackHTTPClient {
 
 struct LiveTestRequest: Codable {
     var action: String // "ping" | "tap_center" | "ble_reconnect"
+}
+
+// MARK: - 主 App 端指令接收服务（127.0.0.1:18766，供扩展把点击指令转交给主 App 蓝牙发送）
+
+final class LoopbackCommandServer {
+    private var listener: NWListener?
+    private let queue = DispatchQueue(label: "app.cmd.server.queue")
+    private let onCommand: (String) -> Void
+
+    init(onCommand: @escaping (String) -> Void) {
+        self.onCommand = onCommand
+    }
+
+    func start() {
+        stop()
+        do {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: 18766)!)
+            l.newConnectionHandler = { [weak self] conn in
+                self?.handle(conn, buffer: Data())
+            }
+            l.start(queue: queue)
+            listener = l
+        } catch {
+            listener = nil
+        }
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+    }
+
+    private func handle(_ conn: NWConnection, buffer: Data) {
+        conn.start(queue: queue)
+        receive(conn, buffer: buffer)
+    }
+
+    private func receive(_ conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self = self else { conn.cancel(); return }
+            if error != nil { conn.cancel(); return }
+            var buf = buffer
+            if let d = data { buf.append(d) }
+
+            if let r = buf.range(of: Data([13, 10, 13, 10])) {
+                let headText = String(data: buf.subdata(in: 0..<r.lowerBound), encoding: .utf8) ?? ""
+                let lines = headText.components(separatedBy: "\r\n")
+                let first = lines.first ?? ""
+                var clen = 0
+                for line in lines.dropFirst() where line.lowercased().hasPrefix("content-length:") {
+                    clen = Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)) ?? 0
+                }
+                let bodyStart = r.upperBound
+                if buf.count - bodyStart >= clen || isComplete {
+                    let avail = max(0, buf.count - bodyStart)
+                    let bodyData = clen > 0 ? buf.subdata(in: bodyStart..<(bodyStart + min(clen, avail))) : Data()
+                    if first.hasPrefix("POST") {
+                        let cmd = String(data: bodyData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        if !cmd.isEmpty { self.onCommand(cmd) }
+                        self.reply(conn, "OK")
+                    } else {
+                        self.reply(conn, "ALIVE")
+                    }
+                    return
+                }
+            }
+            if isComplete {
+                self.reply(conn, "OK")
+                return
+            }
+            self.receive(conn, buffer: buf)
+        }
+    }
+
+    private func reply(_ conn: NWConnection, _ text: String) {
+        let b = Data(text.utf8)
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: \(b.count)\r\nConnection: close\r\n\r\n"
+        var all = Data(head.utf8)
+        all.append(b)
+        conn.send(content: all, completion: .contentProcessed { _ in conn.cancel() })
+    }
 }

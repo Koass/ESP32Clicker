@@ -93,10 +93,8 @@ struct HomeMergedView: View {
     }
 
     private var unifiedStatusText: String {
-        if ble.isChannelReady && hub.statusObj.bleReady { return "鼠标已连接：普通控制与实时找字共用此蓝牙链路" }
-        if hub.statusObj.bleReady { return "实时通道已连鼠标（普通控制可点「连接鼠标」接入）" }
-        if ble.isChannelReady { return "App 已连接鼠标（扩展点击通道正在接入...）" }
-        return "鼠标未连接：点下方「连接鼠标」一次，两处功能共用"
+        if ble.isChannelReady { return "鼠标蓝牙通道已就绪（手动控制与实时找字共用这一条）" }
+        return "鼠标未连接：点下方「连接鼠标」（实时找字也走这一条）"
     }
 
     private var modeSummaryText: String {
@@ -147,6 +145,12 @@ struct HomeMergedView: View {
     }
 
     private func doArmLive() {
+        guard ble.isChannelReady else {
+            ble.startScanning()
+            hub.manualSyncResult = "鼠标蓝牙通道未连接：已自动开始搜索，请先连上鼠标再开启实时找字"
+            return
+        }
+        if !hub.keepAliveEnabled { hub.setKeepAlive(true) }
         let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
         let targetActual = computeActualFireMs() ?? (nowMs + 5000)
         let modeVal = hub.config.armMode ?? 0
@@ -164,14 +168,18 @@ struct HomeMergedView: View {
             Form {
                 Section(header: Text("统一蓝牙鼠标通道")) {
                     HStack(spacing: 8) {
-                        Circle().fill((ble.isChannelReady || hub.statusObj.bleReady) ? Color.green : Color.orange).frame(width: 9, height: 9)
+                        Circle().fill(ble.isChannelReady ? Color.green : Color.orange).frame(width: 9, height: 9)
                         Text(unifiedStatusText).font(.caption)
                     }
                     HStack(spacing: 8) {
-                        Button("连接鼠标") { ble.startScanning(); hub.testAction("ble_start") }.font(.caption).buttonStyle(.borderedProminent)
-                        Button("断开共用") { ble.disconnect(); hub.testAction("ble_stop") }.font(.caption).buttonStyle(.bordered)
-                        Button("重连链路") { ble.startScanning(); hub.testAction("ble_reconnect") }.font(.caption).buttonStyle(.bordered)
+                        Button("连接鼠标") { ble.startScanning() }.font(.caption).buttonStyle(.borderedProminent)
+                        Button("断开蓝牙") { ble.disconnect() }.font(.caption).buttonStyle(.bordered)
+                        Button("重连鼠标") {
+                            ble.disconnect()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { ble.startScanning() }
+                        }.font(.caption).buttonStyle(.bordered)
                     }
+                    .disabled(!ble.isBluetoothReady)
                 }
 
                 Section(header: Text("时间与提前量（定时点击 / 定时开启实时找字共用）")) {
@@ -254,7 +262,7 @@ struct HomeMergedView: View {
                     TextEditor(text: $hub.config.keywordsText).frame(minHeight: 52, maxHeight: 72)
                     TextField("排除词（有则不点目标，默认：支付）", text: Binding(get: { hub.config.blockKeywordsText ?? "支付" }, set: { hub.config.blockKeywordsText = $0 }))
                         .font(.subheadline).textFieldStyle(.roundedBorder)
-                    Text("规则：屏幕里只要出现排除词（如「支付」），就跳过点击你的目标词（如「确认」）。").font(.caption2).foregroundColor(.orange)
+                    Toggle("后台保活（切 App 后持续发蓝牙指令）", isOn: Binding(get: { hub.keepAliveEnabled }, set: { hub.setKeepAlive($0) })).font(.subheadline)
                     Toggle("实时自动点击（关闭则只识别）", isOn: Binding(get: { hub.config.autoClick }, set: { hub.config.autoClick = $0; hub.pushNow() })).font(.subheadline)
                     Picker("开启时机", selection: Binding(get: { hub.config.armMode ?? 0 }, set: { hub.config.armMode = $0 })) {
                         Text("立即开启").tag(0)
@@ -341,11 +349,14 @@ struct HomeMergedView: View {
                         .font(.subheadline).foregroundColor(hub.statusObj.autoClickEffective == true ? .green : .orange)
                     Text("抓屏心跳：" + (hub.statusObj.lastFrameAgeSec.map { String(format: "%.1f 秒前收到画面", $0) } ?? "未收到画面"))
                         .font(.caption2).foregroundColor((hub.statusObj.lastFrameAgeSec ?? 99) < 5 ? .green : .orange)
-                    Text("扩展蓝牙：" + (hub.statusObj.bleDetail ?? (hub.statusObj.bleReady ? "已就绪" : "未连接"))).font(.caption2)
-                    Text("扩展关键词：" + (hub.statusObj.keywordsEffective?.replacingOccurrences(of: "\n", with: "/") ?? "未同步")).font(.caption2)
+                    Text("指令桥状态：" + (hub.statusObj.bleDetail ?? "检查中")).font(.caption2)
+                    Text("主 App 最近写入蓝牙：" + ble.lastSentCommand).font(.caption2).foregroundColor(.blue)
                     Text(hub.statusObj.lastHit).font(.subheadline)
                     Text(hub.statusObj.lastAction).font(.caption).foregroundColor(hub.statusObj.lastAction.contains("安全拦截") ? .orange : .blue)
-                    Text("最近指令：" + (hub.statusObj.lastSentCmd ?? "无")).font(.caption2).foregroundColor(.secondary)
+                    HStack(spacing: 10) {
+                        Button("测试发PING") { ble.sendTestPing() }.font(.caption).buttonStyle(.bordered)
+                        Button("测试点击屏幕中心") { ble.tapAt(xPercent: 50, yPercent: 50) }.font(.caption).buttonStyle(.bordered)
+                    }.disabled(!ble.isChannelReady)
                 }
             }
             .navigationTitle("定时与实时找字")
@@ -362,6 +373,7 @@ struct HomeMergedView: View {
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())
+        .onAppear { hub.attachBLE(ble) }
     }
 }
 
