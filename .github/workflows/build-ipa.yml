@@ -3,7 +3,7 @@ name: Build iOS IPA (ESP32Clicker)
   workflow_dispatch: {}
 jobs:
   build-ipa:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
     - name: Checkout
