@@ -36,6 +36,7 @@ struct LiveOCRStatus: Codable {
     var keywordsEffective: String? = nil
     var bleDetail: String? = nil
     var lastSentCmd: String? = nil
+    var lastFrameAgeSec: Double? = nil
 }
 
 // MARK: - 扩展端微型回环 HTTP 服务（127.0.0.1:18765，不依赖 App Groups）

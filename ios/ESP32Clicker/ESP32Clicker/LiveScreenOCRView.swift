@@ -208,7 +208,7 @@ struct LiveScreenOCRView: View {
                         Circle().fill(hub.bridgeOnline ? Color.green : Color.orange).frame(width: 8, height: 8)
                         Text(hub.syncNote).font(.caption2).foregroundColor(.secondary)
                     }
-                    Text("停止方法：下拉控制中心长按「屏幕录制」图标 → 停止。").font(.caption2).foregroundColor(.secondary)
+                    Text("停止：下拉控制中心长按录屏图标 → 停止。测试时请把「设置→显示与亮度→自动锁定」先设为永不，防止屏幕熄屏锁屏。").font(.caption2).foregroundColor(.secondary)
                 }
 
                 Section(header: Text("2. 关键词、间隔与文字保存（自动保存输入）")) {
@@ -291,6 +291,8 @@ struct LiveScreenOCRView: View {
                     Text("扩展蓝牙：" + (hub.statusObj.bleDetail ?? (hub.statusObj.bleReady ? "已就绪" : "尚未连接")))
                         .font(.caption).foregroundColor(hub.statusObj.bleReady ? .green : .secondary)
 
+                    Text("抓屏心跳：" + (hub.statusObj.lastFrameAgeSec.map { String(format: "%.1f 秒前收到屏幕画面（后台抓屏正常）", $0) } ?? "尚未收到画面"))
+                        .font(.caption2).foregroundColor((hub.statusObj.lastFrameAgeSec ?? 99) < 5 ? .green : .orange)
                     Text("扩展当前关键词：" + (hub.statusObj.keywordsEffective?.replacingOccurrences(of: "\n", with: " / ") ?? "尚未同步"))
                         .font(.caption2).foregroundColor(.secondary)
                     HStack(spacing: 8) {

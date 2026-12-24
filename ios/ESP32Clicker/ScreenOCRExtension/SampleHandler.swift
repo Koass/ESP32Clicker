@@ -15,7 +15,6 @@ final class BLECommandClient: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     private var cmdQueue: [String] = []
     private var awaitingWrite = false
     private let queue: DispatchQueue
-    private let peripheralName: () -> String
     private let onStateChange: (Bool) -> Void
     private let onDetail: (String) -> Void
     private let onWriteSent: (String) -> Void
@@ -24,11 +23,10 @@ final class BLECommandClient: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     private let rxUUID  = CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
     private let hidUUID = CBUUID(string: "1812")
 
-    init(queue: DispatchQueue, peripheralName: @escaping () -> String,
+    init(queue: DispatchQueue,
          onStateChange: @escaping (Bool) -> Void, onDetail: @escaping (String) -> Void,
          onWriteSent: @escaping (String) -> Void) {
         self.queue = queue
-        self.peripheralName = peripheralName
         self.onStateChange = onStateChange
         self.onDetail = onDetail
         self.onWriteSent = onWriteSent
@@ -37,15 +35,29 @@ final class BLECommandClient: NSObject, CBCentralManagerDelegate, CBPeripheralDe
         startWatchdog()
     }
 
+    private var targetNameStorage = "ESP32-Mouse"
+
+    func setPeripheralName(_ name: String) {
+        queue.async { [weak self] in
+            self?.targetNameStorage = name
+        }
+    }
+
     func sendCommand(_ cmd: String) {
-        cmdQueue.append(cmd)
-        if cmdQueue.count > 20 { cmdQueue.removeFirst(cmdQueue.count - 20) }
-        // 若链路已断但还没触发重连，主动踢一下重连
-        if peripheral == nil { connectKnown() }
-        drain()
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.cmdQueue.append(cmd)
+            if self.cmdQueue.count > 20 { self.cmdQueue.removeFirst(self.cmdQueue.count - 20) }
+            if self.peripheral == nil { self.connectKnown() }
+            self.drain()
+        }
     }
 
     func forceReconnect() {
+        queue.async { [weak self] in self?.forceReconnectNow() }
+    }
+
+    private func forceReconnectNow() {
         if let p = peripheral {
             central.cancelPeripheralConnection(p)
         }
@@ -108,7 +120,7 @@ final class BLECommandClient: NSObject, CBCentralManagerDelegate, CBPeripheralDe
             }
             return
         }
-        let targetName = peripheralName()
+        let targetName = targetNameStorage
         onDetail("正在搜索 ESP32-Mouse 蓝牙设备...")
 
         let connected = central.retrieveConnectedPeripherals(withServices: [hidUUID])
@@ -170,7 +182,7 @@ final class BLECommandClient: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
         let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? ""
-        if name == peripheralName() && self.peripheral == nil {
+        if name == targetNameStorage && self.peripheral == nil {
             connect(peripheral)
         }
     }
@@ -245,50 +257,35 @@ final class BLECommandClient: NSObject, CBCentralManagerDelegate, CBPeripheralDe
 }
 
 final class SampleHandler: RPBroadcastSampleHandler {
-    private let bleQueue = DispatchQueue(label: "screen.ocr.ble.queue")
-    private let stateLock = NSLock()
-    private var isProcessingFrame = false
-    private var lastFrameTime: TimeInterval = 0
-    private var ciContext: CIContext?
+    private let ocrQueue = DispatchQueue(label: "screen.ocr.vision.queue") // OCR 与参数/状态队列
+    private let bleQueue = DispatchQueue(label: "screen.ocr.ble.queue")   // 专属于蓝牙的独立队列
+    private let httpQueue = DispatchQueue(label: "screen.ocr.http.queue") // 回环 HTTP 服务队列
 
     private var config = LiveOCRConfig()
     private var status = LiveOCRStatus()
     private var perKeywordLastHit: [String: TimeInterval] = [:]
     private var lastAnyClickTime: TimeInterval = 0
-    private var bleClient: BLECommandClient?
-    private var httpServer: LoopbackHTTPServer?
+    private var lastSentCmdString = "尚未下发任何点击指令"
     private var bleReadyFlag = false
     private var bleDetailString = "初始化蓝牙中"
-    private var lastSentCmdString = "尚未发送点击指令"
     private var broadcasting = false
 
-    override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
-        bleQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.broadcasting = true
-            self.status.broadcasting = true
-            self.status.updatedAt = Date().timeIntervalSince1970
-            self.ciContext = CIContext()
-            // 恢复上一次保存在扩展本地的配置
-            if let saved = UserDefaults.standard.data(forKey: "liveOCRConfigV1"),
-               let decoded = try? JSONDecoder().decode(LiveOCRConfig.self, from: saved) {
-                self.stateLock.lock()
-                self.config = decoded
-                self.stateLock.unlock()
-            }
-            self.setupBLEClient()
-        }
+    private var isProcessingFrame = false
+    private var lastFrameTime: TimeInterval = 0
+    private var lastFrameTimestamp: TimeInterval = 0
+    private let frameLock = NSLock() // 只保护跨线程的抓屏节流/心跳字段
 
+    private var ciContext: CIContext?
+    private var bleClient: BLECommandClient?
+    private var httpServer: LoopbackHTTPServer?
+
+    override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         let server = LoopbackHTTPServer(
-            onConfigData: { [weak self] data in
-                self?.applyConfigData(data)
-            },
-            onTestData: { [weak self] data in
-                self?.handleTestData(data)
-            },
+            onConfigData: { [weak self] data in self?.applyConfigData(data) },
+            onTestData: { [weak self] data in self?.handleTestData(data) },
             statusProvider: { [weak self] in
                 guard let self = self else { return Data() }
-                return self.bleQueue.sync { () -> Data in
+                return self.ocrQueue.sync { () -> Data in
                     self.status.updatedAt = Date().timeIntervalSince1970
                     self.status.bleReady = self.bleReadyFlag
                     self.status.broadcasting = self.broadcasting
@@ -296,55 +293,105 @@ final class SampleHandler: RPBroadcastSampleHandler {
                     self.status.keywordsEffective = self.config.keywordsText
                     self.status.bleDetail = self.bleDetailString
                     self.status.lastSentCmd = self.lastSentCmdString
+                    let lf = self.readLastFrameTimestamp()
+                    if lf > 0 {
+                        self.status.lastFrameAgeSec = max(0, Date().timeIntervalSince1970 - lf)
+                    }
                     return (try? JSONEncoder().encode(self.status)) ?? Data()
                 }
             }
         )
         httpServer = server
         server.start()
-    }
 
-    override func broadcastPaused() {
-        bleQueue.async { [weak self] in
-            self?.status.lastAction = "屏幕直播已暂停"
-        }
-    }
-
-    override func broadcastResumed() {
-        bleQueue.async { [weak self] in
-            self?.status.lastAction = "屏幕直播继续中"
-        }
-    }
-
-    override func broadcastFinished() {
-        bleQueue.async { [weak self] in
-            self?.broadcasting = false
-            self?.status.broadcasting = false
-            self?.httpServer?.stop()
+        ocrQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.broadcasting = true
+            self.status.broadcasting = true
+            self.ciContext = CIContext()
+            if let saved = UserDefaults.standard.data(forKey: "liveOCRConfigV1"),
+               let decoded = try? JSONDecoder().decode(LiveOCRConfig.self, from: saved) {
+                self.config = decoded
+            }
+            self.setupBLEClient()
+            self.bleClient?.setPeripheralName(self.config.peripheralName)
         }
     }
 
     private func setupBLEClient() {
-        bleClient = BLECommandClient(
+        // 仅在 ocrQueue 上调用
+        let client = BLECommandClient(
             queue: self.bleQueue,
-            peripheralName: { [weak self] in self?.config.peripheralName ?? "ESP32-Mouse" },
             onStateChange: { [weak self] ready in
-                self?.bleReadyFlag = ready
-                self?.status.bleReady = ready
+                self?.ocrQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    self.bleReadyFlag = ready
+                    self.status.bleReady = ready
+                }
             },
             onDetail: { [weak self] text in
-                self?.bleDetailString = text
-                self?.status.bleDetail = text
+                self?.ocrQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    self.bleDetailString = text
+                    self.status.bleDetail = text
+                }
             },
             onWriteSent: { [weak self] cmd in
-                self?.lastSentCmdString = "已写入蓝牙: " + cmd
+                self?.ocrQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    self.lastSentCmdString = "已写入蓝牙: " + cmd
+                    self.status.lastSentCmd = self.lastSentCmdString
+                }
             }
         )
+        self.bleClient = client
+    }
+
+    override func broadcastPaused() {
+        ocrQueue.async { [weak self] in
+            self?.status.lastAction = "屏幕直播已被系统暂停（可手动恢复）"
+        }
+    }
+
+    override func broadcastResumed() {
+        ocrQueue.async { [weak self] in
+            self?.status.lastAction = "屏幕直播继续运行中"
+        }
+    }
+
+    override func broadcastFinished() {
+        httpServer?.stop()
+        ocrQueue.async { [weak self] in
+            self?.broadcasting = false
+            self?.status.broadcasting = false
+        }
+    }
+
+    private func readLastFrameTimestamp() -> TimeInterval {
+        frameLock.lock()
+        defer { frameLock.unlock() }
+        return lastFrameTimestamp
+    }
+
+    private func applyConfigData(_ data: Data) {
+        guard let newConfig = try? JSONDecoder().decode(LiveOCRConfig.self, from: data) else { return }
+        ocrQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.config = newConfig
+            self.status.autoClickEffective = newConfig.autoClick
+            self.status.keywordsEffective = newConfig.keywordsText
+            self.bleClient?.setPeripheralName(newConfig.peripheralName)
+            self.status.lastAction = "已同步新配置（关键词 \(newConfig.keywordList.count) 个，自动点击\(newConfig.autoClick ? "开" : "关")）"
+            self.status.updatedAt = Date().timeIntervalSince1970
+            if let encoded = try? JSONEncoder().encode(newConfig) {
+                UserDefaults.standard.set(encoded, forKey: "liveOCRConfigV1")
+            }
+        }
     }
 
     private func handleTestData(_ data: Data) {
         guard let req = try? JSONDecoder().decode(LiveTestRequest.self, from: data) else { return }
-        bleQueue.async { [weak self] in
+        ocrQueue.async { [weak self] in
             guard let self = self else { return }
             if self.bleClient == nil { self.setupBLEClient() }
             switch req.action {
@@ -353,7 +400,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 self.status.lastAction = "手动测试：已触发蓝牙强制重连"
             case "ping":
                 self.bleClient?.sendCommand("PING")
-                self.status.lastAction = "手动测试：已请求发送 PING（看上方“已写入蓝牙”确认）"
+                self.status.lastAction = "手动测试：已请求发送 PING"
             case "tap_center":
                 self.bleClient?.sendCommand("TAPAT 16384 16384 1 150")
                 self.status.lastAction = "手动测试：已请求点击屏幕正中心（16384,16384）"
@@ -364,46 +411,33 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
-    private func applyConfigData(_ data: Data) {
-        guard let newConfig = try? JSONDecoder().decode(LiveOCRConfig.self, from: data) else { return }
-        bleQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.stateLock.lock()
-            self.config = newConfig
-            self.stateLock.unlock()
-            self.status.lastAction = "已同步新配置（关键词 \(newConfig.keywordList.count) 个，自动点击\(newConfig.autoClick ? "开" : "关")）"
-            self.status.updatedAt = Date().timeIntervalSince1970
-            if let encoded = try? JSONEncoder().encode(newConfig) {
-                UserDefaults.standard.set(encoded, forKey: "liveOCRConfigV1")
-            }
-        }
-    }
-
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         guard sampleBufferType == .video, CMSampleBufferIsValid(sampleBuffer) else { return }
 
-        // 快速检查节流与忙碌标志，不阻塞 ReplayKit 帧投递
-        stateLock.lock()
-        let nowTs = Date().timeIntervalSince1970
-        let interval = config.intervalSec
-        if isProcessingFrame || (nowTs - lastFrameTime) < interval {
-            stateLock.unlock()
+        frameLock.lock()
+        lastFrameTimestamp = Date().timeIntervalSince1970
+        let nowTs = lastFrameTimestamp
+        frameLock.unlock()
+
+        // 用原子式占位避免重叠执行 OCR；读取间隔放 ocrQueue 太绕，这里直接读取安全常量 0.35s 做硬下限节流，精确间隔在 ocrQueue 内再控制一次
+        frameLock.lock()
+        if isProcessingFrame || (nowTs - lastFrameTime) < 0.25 {
+            frameLock.unlock()
             return
         }
         isProcessingFrame = true
         lastFrameTime = nowTs
-        let currentConfig = config
-        stateLock.unlock()
+        frameLock.unlock()
 
         autoreleasepool {
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
                 resetBusy()
                 return
             }
-            // 缩放到宽 640 像素以控制内存占用（扩展内存上限约 50MB）并加速 OCR
             let srcW = CVPixelBufferGetWidth(pixelBuffer)
             let srcH = CVPixelBufferGetHeight(pixelBuffer)
             guard srcW > 0, srcH > 0 else { resetBusy(); return }
+
             let scale = 640.0 / Double(srcW)
             let targetW = 640.0
             let targetH = (Double(srcH) * scale).rounded()
@@ -420,26 +454,33 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 resetBusy()
                 return
             }
-            bleQueue.async { [weak self] in
-                self?.runOCRAndClick(image: image, config: currentConfig)
+            ocrQueue.async { [weak self] in
+                self?.runOCRAndClick(image: image)
             }
         }
     }
 
     private func resetBusy() {
-        stateLock.lock()
+        frameLock.lock()
         isProcessingFrame = false
-        stateLock.unlock()
+        frameLock.unlock()
     }
 
-    private func runOCRAndClick(image: CGImage, config: LiveOCRConfig) {
+    private func runOCRAndClick(image: CGImage) {
         defer { resetBusy() }
+        let nowTs = Date().timeIntervalSince1970
         autoreleasepool {
-            self._runOCR(image: image, config: config)
+            _runOCR(image: image, nowTs: nowTs)
         }
     }
 
-    private func _runOCR(image: CGImage, config: LiveOCRConfig) {
+    private func _runOCR(image: CGImage, nowTs: TimeInterval) {
+        let currentConfig = config
+        // 二次精确间隔控制（按用户设定的 intervalSec）
+        if (nowTs - lastAnalyzedTime) < max(0.4, currentConfig.intervalSec) {
+            return
+        }
+        lastAnalyzedTime = nowTs
 
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
@@ -467,55 +508,57 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
 
         status.ocrFrames += 1
-        status.autoClickEffective = config.autoClick
-        status.keywordsEffective = config.keywordsText
+        status.autoClickEffective = currentConfig.autoClick
+        status.keywordsEffective = currentConfig.keywordsText
         status.bleDetail = bleDetailString
         status.lastSentCmd = lastSentCmdString
         status.lastRecognized = Array(items.map { $0.raw }.prefix(15))
         status.updatedAt = Date().timeIntervalSince1970
 
-        let keywords = config.keywordList
+        let keywords = currentConfig.keywordList
         if keywords.isEmpty {
             status.lastAction = "未设置关键词（仅显示识别结果）"
             return
         }
 
-        let now = Date().timeIntervalSince1970
-        if config.autoClick {
-            let minGap = config.effectiveGlobalClickGapSec
-            if now - lastAnyClickTime < minGap {
-                let remain = max(0.1, minGap - (now - lastAnyClickTime))
+        if currentConfig.autoClick {
+            let minGap = currentConfig.effectiveGlobalClickGapSec
+            if nowTs - lastAnyClickTime < minGap {
+                let remain = max(0.1, minGap - (nowTs - lastAnyClickTime))
                 status.lastAction = String(format: "距下次自动点击还需 %.1f 秒（点击间隔生效中）", remain)
                 return
             }
         }
+
         for kw in keywords {
             let lastHitTime = perKeywordLastHit[kw] ?? 0
-            if now - lastHitTime < config.cooldownSec {
-                continue // 该关键词还在冷却中
+            if nowTs - lastHitTime < currentConfig.cooldownSec {
+                continue
             }
             let kwNorm = kw.components(separatedBy: .whitespacesAndNewlines).joined()
             if let hit = items.first(where: { $0.norm.localizedCaseInsensitiveContains(kwNorm) }) {
-                perKeywordLastHit[kw] = now
+                perKeywordLastHit[kw] = nowTs
                 status.lastHit = "命中「\(kw)」-> 文字「\(hit.raw)」(\(String(format: "%.1f", hit.x))%, \(String(format: "%.1f", hit.y))%)"
 
-                if !config.autoClick {
+                if !currentConfig.autoClick {
                     status.lastAction = "已命中文字，但自动点击开关为关（未下发指令）"
                 } else if !bleReadyFlag {
                     status.lastAction = "命中但 ESP32 蓝牙控制未就绪（本次未点击）"
                 } else {
                     let xRaw = Int((max(0, min(100, hit.x)) / 100.0 * 32767.0).rounded())
                     let yRaw = Int((max(0, min(100, hit.y)) / 100.0 * 32767.0).rounded())
-                    let times = max(1, min(20, config.clickTimes))
-                    let interval = max(50, min(1000, config.clickIntervalMs))
+                    let times = max(1, min(20, currentConfig.clickTimes))
+                    let interval = max(50, min(1000, currentConfig.clickIntervalMs))
                     let cmdText = "TAPAT \(xRaw) \(yRaw) \(times) \(interval)"
                     bleClient?.sendCommand(cmdText)
-                    lastAnyClickTime = now
-                    status.lastAction = "已发送点击：(\(xRaw),\(yRaw)) x\(times)，蓝牙点击已下发"
+                    lastAnyClickTime = nowTs
+                    status.lastAction = "已下发点击任务：(\(xRaw),\(yRaw)) x\(times)（写入蓝牙后上方指令列显示已写入）"
                 }
                 return
             }
         }
         status.lastAction = "未命中当前关键词（" + keywords.joined(separator: " / ") + "）"
     }
+
+    private var lastAnalyzedTime: TimeInterval = 0
 }
