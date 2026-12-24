@@ -264,105 +264,97 @@ final class SampleHandler: RPBroadcastSampleHandler {
         status.lastRecognized = Array(items.map { $0.raw }.prefix(15))
         status.updatedAt = Date().timeIntervalSince1970
 
-        let rules = currentConfig.effectiveRules()
-        var blockHitWord: String? = nil
+        let triggerKw = currentConfig.effectiveTriggerKeyword
+        let actionLabel = currentConfig.effectiveActionLabel
+        let trigNorm = triggerKw.components(separatedBy: .whitespacesAndNewlines).joined()
+        let hasTrigger = items.contains { $0.norm.localizedCaseInsensitiveContains(trigNorm) }
+
+        // 额外排除词（默认空）仅用于额外保护，默认由“刷新在不在”决定
+        var extraBlock: String? = nil
         for bw in currentConfig.blockKeywordList {
             let bwNorm = bw.components(separatedBy: .whitespacesAndNewlines).joined()
             if items.contains(where: { $0.norm.localizedCaseInsensitiveContains(bwNorm) }) {
-                blockHitWord = bw
+                extraBlock = bw
                 break
             }
         }
 
-        // A. 定时开启未到点：只识别预览，不点击
+        // A. 定时开启未到点：只识别，不点击
         let nowMs = nowTs * 1000.0
         if let armStart = armedStartEpochMs, nowMs < armStart {
-            for r in rules {
-                let kwNorm = r.keyword.components(separatedBy: .whitespacesAndNewlines).joined()
-                if let hit = items.first(where: { $0.norm.localizedCaseInsensitiveContains(kwNorm) }) {
-                    status.lastHit = "预览命中「\(hit.raw)」"
-                    break
-                }
-            }
-            status.lastAction = String(format: "实时点击定时开启中：约 %.1f 秒后自动开启（当前只识别不点击）", (armStart - nowMs) / 1000.0)
+            status.lastHit = hasTrigger ? "当前有「\(triggerKw)」" : "当前无「\(triggerKw)」"
+            status.lastAction = String(format: "定时开启未到点：约 %.1f 秒后自动开始（当前只识别不点击）", (armStart - nowMs) / 1000.0)
             return
         }
 
-        if rules.isEmpty {
-            status.lastAction = "未添加规则填空项（仅识别显示文字）"
-            return
-        }
-
-        // B. 开启前先执行一轮首轮任务
         if !burstExecuted {
             burstExecuted = true
             if let bc = pendingBurstCmd, !bc.isEmpty {
                 forwardCommandToApp(bc, reason: "前置单 A 连点")
                 lastAnyClickTime = nowTs
                 let durMs = max(0, min(120000, currentConfig.burstDurationMs ?? 0))
-                burstHoldUntilEpochMs = nowMs + durMs + 300.0 // 单A预计耗时 + 0.3秒缓冲后才进入实时找字
-                status.lastAction = "已下发前置单 A 连点（\(bc)），单 A 点完后自动进入实时找字"
+                burstHoldUntilEpochMs = nowMs + durMs + 300.0
+                status.lastAction = "前置单 A 连点中，点完自动进入「刷新/立即支付」逻辑"
                 return
             }
         }
 
-        // 前置单 A 还在点：只识别不点击，等单 A 真正结束再实时点击
         if let holdUntil = burstHoldUntilEpochMs, nowMs < holdUntil {
-            status.lastAction = String(format: "前置单 A 执行中，%.1f 秒后自动开启实时找字点击", (holdUntil - nowMs) / 1000.0)
+            status.lastAction = String(format: "前置单 A 执行中，%.1f 秒后自动开始实时识别", (holdUntil - nowMs) / 1000.0)
             return
         }
 
-        // C. 两次自动点击最小间隔
+        // B. 全局两次点击最小间隔（默认 0 秒不限制）
         if currentConfig.autoClick {
             let minGap = currentConfig.effectiveGlobalClickGapSec
             if minGap > 0 && nowTs - lastAnyClickTime < minGap {
-                let remain = max(0.1, minGap - (nowTs - lastAnyClickTime))
-                status.lastAction = String(format: "距下次自动点击还需 %.1f 秒（点击间隔生效中）", remain)
+                let remain = max(0.05, minGap - (nowTs - lastAnyClickTime))
+                status.lastAction = String(format: "点击间隔中（还需 %.2f 秒）", remain)
                 return
             }
         }
 
-        // D. 按顺序匹配每一条「文字 -> 坐标」规则
-        for rule in rules {
-            let kwKey = rule.keyword
-            let lastHitTime = perKeywordLastHit[kwKey] ?? 0
-            if currentConfig.cooldownSec > 0 && (nowTs - lastHitTime) < currentConfig.cooldownSec { continue }
-            let kwNorm = rule.keyword.components(separatedBy: .whitespacesAndNewlines).joined()
-            if let hit = items.first(where: { $0.norm.localizedCaseInsensitiveContains(kwNorm) }) {
-                if let bw = blockHitWord {
-                    status.lastHit = "看到规则词「\(rule.keyword)」，但屏幕含排除词「\(bw)」"
-                    status.lastAction = "安全拦截：屏幕含「\(bw)」，已跳过点击「\(rule.keyword)」（未下发指令）"
-                    return
-                }
-
-                perKeywordLastHit[kwKey] = nowTs
-                let useRulePos = currentConfig.effectiveClickFixedPos
-                let targetXPct = useRulePos ? min(100, max(0, rule.x)) : hit.x
-                let targetYPct = useRulePos ? min(100, max(0, rule.y)) : hit.y
-
-                if !currentConfig.autoClick {
-                    status.lastHit = "命中规则「\(rule.keyword)」-> 指定位置 (\(String(format: "%.1f", targetXPct))%, \(String(format: "%.1f", targetYPct))%)"
-                    status.lastAction = "已命中规则，但实时自动点击开关为关（未下发指令）"
-                    return
-                }
-
-                let xRaw = Int((max(0, min(100, targetXPct)) / 100.0 * 32767.0).rounded())
-                let yRaw = Int((max(0, min(100, targetYPct)) / 100.0 * 32767.0).rounded())
+        // C. 核心双态逻辑：有「刷新」不点「立即支付」；「刷新」没了点「立即支付」
+        if hasTrigger {
+            let tx = currentConfig.effectiveTriggerX
+            let ty = currentConfig.effectiveTriggerY
+            status.lastHit = "屏幕有「\(triggerKw)」（默认刷新坐标 \(String(format: "%.0f", tx))%, \(String(format: "%.0f", ty))%）"
+            if !currentConfig.autoClick {
+                status.lastAction = "只识别模式：有「\(triggerKw)」，不点「\(actionLabel)」"
+            } else if !currentConfig.effectiveTapTriggerOnRefresh {
+                status.lastAction = "有「\(triggerKw)」：按设置暂不点击，等「刷新」消失再点「\(actionLabel)」"
+            } else if let eb = extraBlock {
+                status.lastAction = "排除词「\(eb)」命中，本次不点"
+            } else {
+                let xRaw = Int((min(100, max(0, tx)) / 100.0 * 32767.0).rounded())
+                let yRaw = Int((min(100, max(0, ty)) / 100.0 * 32767.0).rounded())
                 let times = max(1, min(20, currentConfig.clickTimes))
-                let interval = max(50, min(1000, currentConfig.clickIntervalMs))
-                forwardCommandToApp("TAPAT \(xRaw) \(yRaw) \(times) \(interval)", reason: "规则命中")
+                let interval = max(50, min(2000, currentConfig.clickIntervalMs))
+                forwardCommandToApp("TAPAT \(xRaw) \(yRaw) \(times) \(interval)", reason: "点刷新")
                 lastAnyClickTime = nowTs
-                status.lastHit = "命中「\(rule.keyword)」（文字在 \(String(format: "%.1f", hit.x))%,\(String(format: "%.1f", hit.y))%）"
-                status.lastAction = useRulePos
-                    ? "按该行坐标点击 (\(String(format: "%.1f", targetXPct))%, \(String(format: "%.1f", targetYPct))%) 已交主 App 发送"
-                    : "点文字本身 (\(xRaw),\(yRaw)) 已交主 App 发送"
-                return
+                status.lastAction = "有「\(triggerKw)」→ 已点刷新位置 (\(xRaw),\(yRaw)) x\(times)，暂不点「\(actionLabel)」"
             }
+            return
         }
-        if let bw = blockHitWord {
-            status.lastAction = "屏幕含排除词「\(bw)」，保护中（未命中规则词）"
-        } else {
-            status.lastAction = "未命中任何规则词（共 \(rules.count) 条规则扫描中）"
+
+        // 刷新没了 -> 点「立即支付」默认坐标 (85, 92)
+        status.lastHit = "屏幕已无「\(triggerKw)」（刷新没了）"
+        if !currentConfig.autoClick {
+            status.lastAction = "只识别模式：刷新没了（未点「\(actionLabel)」）"
+            return
         }
+        if let eb = extraBlock {
+            status.lastAction = "排除词「\(eb)」命中，本次不点"
+            return
+        }
+        let ax = currentConfig.effectiveActionX
+        let ay = currentConfig.effectiveActionY
+        let xRaw = Int((min(100, max(0, ax)) / 100.0 * 32767.0).rounded())
+        let yRaw = Int((min(100, max(0, ay)) / 100.0 * 32767.0).rounded())
+        let times = max(1, min(20, currentConfig.clickTimes))
+        let interval = max(50, min(2000, currentConfig.clickIntervalMs))
+        forwardCommandToApp("TAPAT \(xRaw) \(yRaw) \(times) \(interval)", reason: "点立即支付")
+        lastAnyClickTime = nowTs
+        status.lastAction = "刷新没了 → 已点「\(actionLabel)」(\(xRaw),\(yRaw)) x\(times)"
     }
 }

@@ -51,6 +51,13 @@ struct LiveOCRConfig: Codable {
     var fixedYPercent: Double? = nil          // 指定位置 Y% (0~100)
     var rules: [OCRRuleItem]? = nil            // 多条 识别文字->坐标 规则填空列表（优先于单一关键词）
     var burstDurationMs: Double? = nil        // 前置单A连点预计耗时毫秒（点完再开启实时找字）
+    var triggerKeyword: String? = nil         // 触发词（默认“刷新”）
+    var actionLabel: String? = nil            // 目标词标签（默认“立即支付”）
+    var triggerX: Double? = nil               // 刷新坐标 X%（默认 50）
+    var triggerY: Double? = nil               // 刷新坐标 Y%（默认 50）
+    var actionX: Double? = nil                // 立即支付坐标 X%（默认 85）
+    var actionY: Double? = nil                // 立即支付坐标 Y%（默认 92）
+    var tapTriggerOnRefresh: Bool? = nil      // 有刷新时是否点刷新坐标（默认 true，不勾则只等待）
 
     var effectiveClickFixedPos: Bool {
         clickFixedPos ?? true // 默认使用规则右侧坐标点击，可切换为点文字本身
@@ -72,7 +79,26 @@ struct LiveOCRConfig: Codable {
     }
 
     var effectiveBlockKeywordsText: String {
-        blockKeywordsText ?? "支付"
+        blockKeywordsText ?? "" // 默认不排除词，避免“支付”挡住“立即支付”
+    }
+
+    var effectiveTriggerKeyword: String {
+        let t = (triggerKeyword ?? "刷新").trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? "刷新" : t
+    }
+
+    var effectiveActionLabel: String {
+        let t = (actionLabel ?? "立即支付").trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? "立即支付" : t
+    }
+
+    var effectiveTriggerX: Double { min(100.0, max(0.0, triggerX ?? 50.0)) }
+    var effectiveTriggerY: Double { min(100.0, max(0.0, triggerY ?? 50.0)) }
+    var effectiveActionX: Double { min(100.0, max(0.0, actionX ?? 85.0)) }
+    var effectiveActionY: Double { min(100.0, max(0.0, actionY ?? 92.0)) }
+
+    var effectiveTapTriggerOnRefresh: Bool {
+        tapTriggerOnRefresh ?? true
     }
 
     var blockKeywordList: [String] {

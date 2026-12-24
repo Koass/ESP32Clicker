@@ -42,6 +42,8 @@ final class LiveOCRSyncHub: ObservableObject {
     @Published var bridgeOnline: Bool = false
     @Published var syncNote: String = "开启实时屏幕直播后，配置会自动同步给后台扩展"
     @Published var manualSyncResult: String = ""
+    @Published var paramSavedNote: String = ""
+    @Published var textSavedNote: String = ""
     @Published var keepAliveEnabled: Bool = true
     private var audioPlayer: AVAudioPlayer?
     private var cmdServer: LoopbackCommandServer?
@@ -75,7 +77,23 @@ final class LiveOCRSyncHub: ObservableObject {
         } else {
             self.rules = [OCRRuleItem(keyword: "立即预订", x: 50, y: 50), OCRRuleItem(keyword: "确定", x: 90, y: 96)]
         }
-        self.config.cooldownSec = 0 // 本次更新默认关闭同词冷却（同词不冷却直接点）
+        let flagKey = "appliedDefaults20261225B"
+        if !UserDefaults.standard.bool(forKey: flagKey) {
+            UserDefaults.standard.set(true, forKey: flagKey)
+            config.cooldownSec = 0            // 同词冷却默认 0
+            config.globalClickGapSec = 0      // 两次点击间隔默认 0 秒
+            config.intervalSec = 0.5          // 抓屏识别间隔默认 0.5 秒
+            config.clickIntervalMs = 200      // 每次命中单下间隔默认 200ms
+            config.clickTimes = 2             // 每次命中默认连点 2 下
+            config.blockKeywordsText = ""     // 排除词默认空，避免误拦“立即支付”
+            config.triggerKeyword = "刷新"
+            config.actionLabel = "立即支付"
+            config.triggerX = 50; config.triggerY = 50
+            config.actionX = 85; config.actionY = 92
+            config.tapTriggerOnRefresh = true
+            config.burstBeforeLive = false
+            config.armMode = 0
+        }
         persistConfig()
         loadItems()
         timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
@@ -292,6 +310,14 @@ final class LiveOCRSyncHub: ObservableObject {
         rules.removeAll { $0.id == id }
     }
 
+    func saveParamsOnly() {
+        persistConfig()
+        pushNow()
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        paramSavedNote = "参数已保存(" + f.string(from: Date()) + ")"
+    }
+
     func saveCurrentText() {
         let trimmed = config.keywordsText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return }
@@ -299,6 +325,7 @@ final class LiveOCRSyncHub: ObservableObject {
         savedItems.insert(SavedTextItem(id: UUID(), title: preview, text: trimmed), at: 0)
         if savedItems.count > 50 { savedItems.removeLast() }
         persistItems()
+        textSavedNote = "文字已保存(共\(savedItems.count)条)"
     }
 
     func saveRecognizedText() {
@@ -308,6 +335,7 @@ final class LiveOCRSyncHub: ObservableObject {
         savedItems.insert(SavedTextItem(id: UUID(), title: "识别：" + first, text: joined), at: 0)
         if savedItems.count > 50 { savedItems.removeLast() }
         persistItems()
+        textSavedNote = "文字已保存(共\(savedItems.count)条)"
     }
 
     func deleteItem(_ item: SavedTextItem) {
@@ -322,7 +350,7 @@ final class LiveOCRSyncHub: ObservableObject {
 
     func copyToClipboard(_ text: String) {
         UIPasteboard.general.string = text
-        manualSyncResult = "已复制到剪贴板"
+        textSavedNote = "已复制到剪贴板"
     }
 
     func hideKeyboard() {

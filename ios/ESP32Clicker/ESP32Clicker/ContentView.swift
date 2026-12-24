@@ -16,16 +16,12 @@ struct ContentView: View {
 }
 
 final class CoordState: ObservableObject {
-    @Published var x1: String = "50.0"
-    @Published var y1: String = "50.0"
-    @Published var x2: String = "50.0"
-    @Published var y2: String = "65.0"
+    // 单 A 默认坐标 85, 92
+    @Published var x1: String = "85"
+    @Published var y1: String = "92"
 
     var aPair: (Double, Double) {
-        (min(100.0, max(0.0, Double(x1) ?? 50.0)), min(100.0, max(0.0, Double(y1) ?? 50.0)))
-    }
-    var bPair: (Double, Double) {
-        (min(100.0, max(0.0, Double(x2) ?? 50.0)), min(100.0, max(0.0, Double(y2) ?? 65.0)))
+        (min(100.0, max(0.0, Double(x1) ?? 85.0)), min(100.0, max(0.0, Double(y1) ?? 92.0)))
     }
 }
 
@@ -34,26 +30,35 @@ struct HomeMergedView: View {
     @EnvironmentObject var coordState: CoordState
     @ObservedObject private var hub = LiveOCRSyncHub.shared
 
-    @State private var targetHour: String = "20"
+    // 运行模式：0=单A，1=实时找字（刷新/立即支付逻辑）
+    @State private var modeTab: Int = 1
+
+    @State private var targetHour: String = "04"
     @State private var targetMin: String = "00"
     @State private var targetSec: String = "00"
     @State private var targetMs: String = "0"
     @State private var earlyMsText: String = "0"
     @State private var ifPassedTomorrow: Bool = true
 
-    // runMode: 0 = 单A, 1 = 单A后实时找字
-    @State private var runMode: Int = 1
     @State private var intervalMsText: String = "120"
     @State private var singleTimesText: String = "20"
     @State private var singleInfinite: Bool = false
-    @State private var preAText: String = "5"
-    @State private var armDelayText: String = "5"
-    @State private var gapSecText: String = "0.5"
-    @State private var scanSecText: String = "1.0"
-    @State private var cooldownSecText: String = "0"
-    @State private var holdMsText: String = "120"
-    @State private var tapTimesText: String = "1"
-    @State private var showAdv = false
+    @State private var countAutoFire: Bool = false
+
+    // 实时找字参数（字符串输入框）
+    @State private var trigWordText: String = "刷新"
+    @State private var trigXText: String = "50"
+    @State private var trigYText: String = "50"
+    @State private var actWordText: String = "立即支付"
+    @State private var actXText: String = "85"
+    @State private var actYText: String = "92"
+
+    @State private var gapSecText: String = "0"
+    @State private var scanSecText: String = "0.5"
+    @State private var holdMsText: String = "200"
+    @State private var tapTimesText: String = "2"
+    @State private var blockText: String = ""
+    @State private var showSavedTexts = false
     @State private var showAlert = false
 
     private var earlyMsClamped: Int64 {
@@ -89,10 +94,32 @@ struct HomeMergedView: View {
         targetMs = String((Int(round(Double(c.nanosecond ?? 0) / 1_000_000.0))) % 1000)
     }
 
-    private var ivMs: Int { intFrom(intervalMsText, fallback: 120, minV: 30, maxV: 3000) }
-    private var singleTimesInt: Int { intFrom(singleTimesText, fallback: 20, minV: 1, maxV: 100000) }
-    private var preACount: Int { intFrom(preAText, fallback: 5, minV: 1, maxV: 1000) }
-    private var armDelayDouble: Double { doubleFrom(armDelayText, fallback: 5, minV: 0, maxV: 300) }
+    private func nextTopOfHour() -> Date {
+        let now = Date()
+        let cal = Calendar.current
+        if let d = cal.nextDate(after: now, matching: DateComponents(minute: 0, second: 0), matchingPolicy: .nextTime) {
+            return d
+        }
+        let comps = cal.dateComponents([.year, .month, .day, .hour], from: now)
+        return (cal.date(from: comps) ?? now).addingTimeInterval(3600)
+    }
+
+    private func startNextHourCountdown() {
+        let nextHour = nextTopOfHour()
+        setQuickTarget(nextHour)
+        targetMs = "0"
+        ifPassedTomorrow = true
+        guard countAutoFire else { return } // 未勾选「到点自动开始」则只做倒计时显示
+        if modeTab == 0 {
+            doSingleA(immediate: false)
+        } else {
+            collectLiveInputs()
+            guard ble.isChannelReady else { ble.startScanning(); return }
+            hub.setKeepAlive(true)
+            let targetActual = computeActualFireMs() ?? Int64(Date().timeIntervalSince1970 * 1000.0)
+            hub.armLiveNow(mode: 2, delaySec: 0, targetActualMs: targetActual, burstCmd: nil, burstEnabled: false)
+        }
+    }
 
     private func intFrom(_ text: String, fallback: Int, minV: Int, maxV: Int) -> Int {
         if let i = Int(text) { return min(maxV, max(minV, i)) }
@@ -105,25 +132,25 @@ struct HomeMergedView: View {
         return min(maxV, max(minV, d))
     }
 
-    private func percentBinding(_ b: Binding<Double>) -> Binding<String> {
-        Binding(
-            get: { String(format: "%.4g", b.wrappedValue) },
-            set: { b.wrappedValue = min(100.0, max(0.0, Double($0) ?? 0)) }
-        )
+    private var ivMs: Int { intFrom(intervalMsText, fallback: 120, minV: 30, maxV: 3000) }
+
+    // 把实时文字输入同步到 hub.config（只在点执行/保存按钮时统一收集，平时文本不被覆盖）
+    private func collectLiveInputs() {
+        hub.config.triggerKeyword = trigWordText
+        hub.config.triggerX = doubleFrom(trigXText, fallback: 50, minV: 0, maxV: 100)
+        hub.config.triggerY = doubleFrom(trigYText, fallback: 50, minV: 0, maxV: 100)
+        hub.config.actionLabel = actWordText
+        hub.config.actionX = doubleFrom(actXText, fallback: 85, minV: 0, maxV: 100)
+        hub.config.actionY = doubleFrom(actYText, fallback: 92, minV: 0, maxV: 100)
+        hub.config.globalClickGapSec = max(0, min(60, doubleFrom(gapSecText, fallback: 0, minV: 0, maxV: 60)))
+        hub.config.intervalSec = max(0.3, min(10, doubleFrom(scanSecText, fallback: 0.5, minV: 0.3, maxV: 10)))
+        hub.config.cooldownSec = 0 // 同词冷却固定 0 秒，同词不冷却
+        hub.config.clickIntervalMs = intFrom(holdMsText, fallback: 200, minV: 50, maxV: 2000)
+        hub.config.clickTimes = intFrom(tapTimesText, fallback: 2, minV: 1, maxV: 20)
+        hub.config.blockKeywordsText = blockText
+        hub.config.burstBeforeLive = false
     }
 
-    private func buildPreACmd() -> String {
-        let a = coordState.aPair
-        let xRaw = BLEController.percentToRaw(a.0)
-        let yRaw = BLEController.percentToRaw(a.1)
-        return "AUTOAT \(xRaw) \(yRaw) \(ivMs) \(preACount)"
-    }
-
-    private func preADurationMs() -> Double {
-        Double(preACount * ivMs)
-    }
-
-    // 纯单 A 模式：立即或定时连点
     private func doSingleA(immediate: Bool) {
         guard ble.isChannelReady else {
             ble.startScanning()
@@ -131,7 +158,7 @@ struct HomeMergedView: View {
             return
         }
         let a = coordState.aPair
-        let tCount = singleInfinite ? 0 : singleTimesInt
+        let tCount = singleInfinite ? 0 : intFrom(singleTimesText, fallback: 20, minV: 1, maxV: 100000)
         if immediate {
             ble.startPositionAutoClick(xPercent: a.0, yPercent: a.1, intervalMs: ivMs, times: tCount)
         } else {
@@ -140,32 +167,28 @@ struct HomeMergedView: View {
         }
     }
 
-    // 单A后实时找字：开始（立即或按开启时机），单A点完自动切实时找字
-    private func doPreAThenLive(autoClick: Bool) {
+    private func doStartLiveClick(autoClick: Bool) {
+        collectLiveInputs()
         guard ble.isChannelReady else {
             ble.startScanning()
             hub.manualSyncResult = "请先连接鼠标蓝牙通道再开启"
             return
         }
         hub.setKeepAlive(true)
-        let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
         if autoClick {
-            let modeVal = hub.config.armMode ?? 0
-            let targetActual = computeActualFireMs() ?? (nowMs + 3000)
-            hub.armLiveNow(
-                mode: modeVal,
-                delaySec: armDelayDouble,
-                targetActualMs: modeVal == 2 ? targetActual : nowMs,
-                burstCmd: buildPreACmd(),
-                burstEnabled: true,
-                burstDurationMs: preADurationMs()
-            )
+            let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+            hub.config.autoClick = true
+            hub.config.armMode = 0
+            hub.armLiveNow(mode: 0, delaySec: 0, targetActualMs: nowMs, burstCmd: nil, burstEnabled: false)
         } else {
-            // 只识别测试：跳过单 A，直接测试规则是否命中
-            hub.config.burstBeforeLive = false
             hub.config.autoClick = false
             hub.pushNow()
         }
+    }
+
+    private func saveParamsAction() {
+        collectLiveInputs()
+        hub.saveParamsOnly()
     }
 
     var body: some View {
@@ -173,8 +196,8 @@ struct HomeMergedView: View {
             Form {
                 sectionPrepare
                 sectionTime
-                sectionModeAndRules
-                sectionStopAndStatus
+                sectionMode
+                sectionTextAndStatus
             }
             .navigationTitle("点击助手")
             .toolbar {
@@ -186,24 +209,25 @@ struct HomeMergedView: View {
             .alert("时间设置有误", isPresented: $showAlert) {
                 Button("好", role: .cancel) {}
             } message: {
-                Text("请检查目标时分秒输入，或开启「顺延到明天」。")
+                Text("请检查目标时分秒输入，或开启「顺延」。")
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())
         .onAppear {
             hub.attachBLE(ble)
-            gapSecText = String(format: "%.4g", hub.config.globalClickGapSec ?? 0.5)
+            // 同步默认参数显示
+            trigWordText = hub.config.effectiveTriggerKeyword
+            trigXText = String(format: "%.4g", hub.config.effectiveTriggerX)
+            trigYText = String(format: "%.4g", hub.config.effectiveTriggerY)
+            actWordText = hub.config.effectiveActionLabel
+            actXText = String(format: "%.4g", hub.config.effectiveActionX)
+            actYText = String(format: "%.4g", hub.config.effectiveActionY)
+            gapSecText = String(format: "%.4g", hub.config.globalClickGapSec ?? 0)
             scanSecText = String(format: "%.4g", hub.config.intervalSec)
-            cooldownSecText = "0"
             holdMsText = String(hub.config.clickIntervalMs)
             tapTimesText = String(hub.config.clickTimes)
-            armDelayText = String(format: "%.4g", hub.config.armDelaySec ?? 5.0)
+            blockText = hub.config.blockKeywordsText ?? ""
         }
-        .onChange(of: gapSecText) { v in hub.config.globalClickGapSec = max(0, min(60, self.doubleFrom(v, fallback: 0.5, minV: 0, maxV: 60))) }
-        .onChange(of: scanSecText) { v in hub.config.intervalSec = max(0.2, min(10, self.doubleFrom(v, fallback: 1.0, minV: 0.2, maxV: 10))) }
-        .onChange(of: cooldownSecText) { v in hub.config.cooldownSec = max(0, min(60, self.doubleFrom(v, fallback: 0, minV: 0, maxV: 60))) }
-        .onChange(of: holdMsText) { v in hub.config.clickIntervalMs = self.intFrom(v, fallback: 120, minV: 50, maxV: 2000) }
-        .onChange(of: tapTimesText) { v in hub.config.clickTimes = self.intFrom(v, fallback: 1, minV: 1, maxV: 20) }
     }
 
     @ViewBuilder
@@ -211,7 +235,7 @@ struct HomeMergedView: View {
         Section(header: Text("1. 连接与准备")) {
             HStack(spacing: 8) {
                 Circle().fill(ble.isChannelReady ? Color.green : Color.orange).frame(width: 9, height: 9)
-                Text(ble.isChannelReady ? "鼠标蓝牙已连接（全功能共用）" : "鼠标未连接").font(.subheadline)
+                Text(ble.isChannelReady ? "鼠标蓝牙已连接（共用）" : "鼠标未连接").font(.subheadline)
                 Spacer()
                 Button(ble.isChannelReady ? "断开" : "连接鼠标") {
                     if ble.isChannelReady { ble.disconnect() } else { ble.startScanning() }
@@ -219,250 +243,182 @@ struct HomeMergedView: View {
             }.disabled(!ble.isBluetoothReady)
 
             HStack {
-                SystemBroadcastPickerBox().frame(width: 44, height: 44)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("实时找字需点左边蓝钮开抓屏").font(.caption)
-                    Text("纯单 A 连点不用开抓屏").font(.caption2).foregroundColor(.secondary)
-                }
+                SystemBroadcastPickerBox().frame(width: 42, height: 42)
+                Text("实时找字先点蓝钮开抓屏").font(.caption)
+                Spacer()
             }
-            Toggle("后台保活（切 App 后持续点击）", isOn: Binding(get: { hub.keepAliveEnabled }, set: { hub.setKeepAlive($0) })).font(.subheadline)
+            Toggle("后台保活（切 App 持续点击）", isOn: Binding(get: { hub.keepAliveEnabled }, set: { hub.setKeepAlive($0) })).font(.caption)
         }
     }
 
     @ViewBuilder
     private var sectionTime: some View {
-        Section(header: Text("2. 时间设置")) {
+        Section(header: Text("2. 时间与整点倒计时")) {
             TimelineView(.periodic(from: Date(), by: 0.05)) { ctx in
-                Text("现在：" + ContentViewTimeText.format(ctx.date))
-                    .font(.system(size: 18, weight: .semibold, design: .monospaced))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("现在：" + Self.fmt(ctx.date))
+                        .font(.system(size: 17, weight: .semibold, design: .monospaced))
+                    if let target = computeActualFireMs() {
+                        let remainSec = max(0, Double(target)/1000.0 - ctx.date.timeIntervalSince1970)
+                        let mins = Int(remainSec) / 60
+                        let secs = remainSec - Double(mins * 60)
+                        Text(String(format: "距目标还剩 %d分 %.2f秒", mins, secs))
+                            .font(.system(size: 12, design: .monospaced)).foregroundColor(.blue)
+                    }
+                }
             }
             HStack(spacing: 5) {
-                TextField("时", text: $targetHour).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 44)
+                TextField("时", text: $targetHour).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 40)
                 Text(":")
-                TextField("分", text: $targetMin).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 44)
+                TextField("分", text: $targetMin).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 40)
                 Text(":")
-                TextField("秒", text: $targetSec).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 44)
+                TextField("秒", text: $targetSec).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 40)
                 Text("+")
-                TextField("ms", text: $targetMs).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 52)
+                TextField("ms", text: $targetMs).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 46)
                 Toggle("顺延", isOn: $ifPassedTomorrow).font(.caption2)
             }
-            HStack(spacing: 6) {
-                Button("+10秒") { setQuickTarget(Date().addingTimeInterval(10)); ifPassedTomorrow = false }.buttonStyle(.bordered).font(.caption2)
-                Button("下一整分") {
-                    let next = Calendar.current.date(byAdding: .minute, value: 1, to: Date())!
-                    let c = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: next)
-                    setQuickTarget(Calendar.current.date(from: c) ?? next)
-                    targetMs = "0"; ifPassedTomorrow = true
-                }.buttonStyle(.bordered).font(.caption2)
-                Button("20:00") { targetHour="20"; targetMin="00"; targetSec="00"; targetMs="0"; ifPassedTomorrow=true }.buttonStyle(.bordered).font(.caption2)
+            HStack(spacing: 8) {
+                Button("下一个整点倒计时") { startNextHourCountdown() }
+                    .font(.caption).buttonStyle(.borderedProminent)
+                Toggle("到点自动开始", isOn: $countAutoFire).font(.caption2)
+                Spacer()
             }
             HStack(spacing: 6) {
-                Text("提前量").font(.subheadline)
-                TextField("0", text: $earlyMsText).keyboardType(.numbersAndPunctuation).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 52)
-                Text("ms").font(.caption2).foregroundColor(.secondary)
+                Text("提前量(ms)").font(.caption)
+                TextField("0", text: $earlyMsText).keyboardType(.numbersAndPunctuation).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 50).font(.caption)
                 Button("0") { earlyMsText = "0" }.font(.caption2).buttonStyle(.bordered)
                 Button("50") { earlyMsText = "50" }.font(.caption2).buttonStyle(.bordered)
-                Button("100") { earlyMsText = "100" }.font(.caption2).buttonStyle(.bordered)
-                Spacer()
-                if let f = computeActualFireMs() {
-                    Text("实际 " + ContentViewTimeText.format(Date(timeIntervalSince1970: Double(f)/1000.0)).suffix(12))
-                        .font(.system(size: 11, design: .monospaced)).foregroundColor(.blue)
-                }
             }
         }
     }
 
     @ViewBuilder
-    private var sectionModeAndRules: some View {
-        Section(header: Text("3. 模式与参数")) {
-            Picker("运行模式", selection: $runMode) {
+    private var sectionMode: some View {
+        Section(header: Text("3. 模式与参数（全数字输入）")) {
+            Picker("模式", selection: $modeTab) {
                 Text("单A").tag(0)
-                Text("单A后实时找字").tag(1)
+                Text("实时找字").tag(1)
             }.pickerStyle(.segmented)
-
-            HStack(spacing: 6) {
-                Text("点 A:").font(.caption)
-                TextField("X", text: $coordState.x1).keyboardType(.decimalPad).textFieldStyle(.roundedBorder).frame(width: 52).font(.caption)
-                TextField("Y", text: $coordState.y1).keyboardType(.decimalPad).textFieldStyle(.roundedBorder).frame(width: 52).font(.caption)
-                Text("%").font(.caption2).foregroundColor(.secondary)
-                Spacer()
-                Button("测试单击 A") { ble.tapAt(xPercent: coordState.aPair.0, yPercent: coordState.aPair.1) }
-                    .font(.caption2).buttonStyle(.bordered).disabled(!ble.isChannelReady)
-            }
-
-            HStack(spacing: 8) {
-                Text("单 A 间隔(ms)").font(.caption)
-                TextField("120", text: $intervalMsText).keyboardType(.numbersAndPunctuation).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 64).font(.caption)
-                Spacer()
-            }
-
-            if runMode == 0 {
-                HStack(spacing: 8) {
-                    Toggle("无限", isOn: $singleInfinite).font(.caption)
-                    if !singleInfinite {
-                        Text("次数").font(.caption)
-                        TextField("20", text: $singleTimesText).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 58).font(.caption)
-                    }
-                    Spacer()
-                }
-                HStack(spacing: 10) {
-                    Button("立即单A连点") { doSingleA(immediate: true) }.font(.caption).buttonStyle(.bordered)
-                    Button("到上方时刻定时单A") { doSingleA(immediate: false) }.font(.caption).buttonStyle(.borderedProminent)
-                }.disabled(!ble.isChannelReady)
+            if modeTab == 0 {
+                singleAFields
             } else {
-                preAFields
-                liveRulesFields
+                liveFields
             }
         }
     }
 
     @ViewBuilder
-    private var preAFields: some View {
+    private var singleAFields: some View {
+        HStack(spacing: 6) {
+            Text("点A").font(.caption)
+            TextField("85", text: $coordState.x1).keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 46).font(.caption)
+            TextField("92", text: $coordState.y1).keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 46).font(.caption)
+            Text("X,Y %").font(.caption2).foregroundColor(.secondary)
+            Spacer()
+            Button("单击试") { ble.tapAt(xPercent: coordState.aPair.0, yPercent: coordState.aPair.1) }.font(.caption2).buttonStyle(.bordered).disabled(!ble.isChannelReady)
+        }
         HStack(spacing: 8) {
-            Text("前置单 A 次数").font(.caption)
-            TextField("5", text: $preAText).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 58).font(.caption)
-            Text("次（点完切实时找字）").font(.caption2).foregroundColor(.secondary)
-            Spacer()
+            Text("间隔(ms)").font(.caption)
+            TextField("120", text: $intervalMsText).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 56).font(.caption)
+            Text("次数").font(.caption)
+            TextField("20", text: $singleTimesText).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 56).font(.caption)
+            Toggle("无限", isOn: $singleInfinite).font(.caption2)
         }
-        Divider()
-        HStack {
-            Text("实时规则（文字 → X, Y）").font(.caption)
-            Spacer()
-        }
+        HStack(spacing: 10) {
+            Button("立即单A连点") { doSingleA(immediate: true) }.font(.caption).buttonStyle(.bordered)
+            Button("定时单A") { doSingleA(immediate: false) }.font(.caption).buttonStyle(.borderedProminent)
+        }.disabled(!ble.isChannelReady)
+        Text("定时单A按上方「实际时刻」触发；点「下一个整点倒计时」会自动按整点定时单A").font(.caption2).foregroundColor(.secondary)
     }
 
     @ViewBuilder
-    private var liveRulesFields: some View {
-        Picker("点击位置方式", selection: Binding(get: { hub.config.effectiveClickFixedPos }, set: { hub.config.clickFixedPos = $0 })) {
-            Text("按各行坐标").tag(true)
-            Text("点文字本身").tag(false)
-        }.pickerStyle(.segmented)
-
-        ForEach($hub.rules, id: \.id) { ruleBinding in
-            HStack(spacing: 5) {
-                TextField("文字 如:立即预订", text: ruleBinding.keyword).font(.caption).textFieldStyle(.roundedBorder)
-                TextField("X", text: percentBinding(ruleBinding.x)).keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 40).font(.caption)
-                TextField("Y", text: percentBinding(ruleBinding.y)).keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 40).font(.caption)
-                Button("删") { hub.removeRule(id: ruleBinding.wrappedValue.id) }.font(.caption2).foregroundColor(.red)
-            }
+    private var liveFields: some View {
+        HStack(spacing: 4) {
+            Text("触发词").font(.caption2)
+            TextField("刷新", text: $trigWordText).textFieldStyle(.roundedBorder).frame(width: 50).font(.caption)
+            Text("X").font(.caption2)
+            TextField("50", text: $trigXText).keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 40).font(.caption)
+            Text("Y").font(.caption2)
+            TextField("50", text: $trigYText).keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 40).font(.caption)
         }
-
-        HStack(spacing: 8) {
-            Button("+ 添加一行") { hub.addRule() }.font(.caption2).buttonStyle(.bordered)
-            Button("示例（预订/确定）") {
-                hub.rules = [OCRRuleItem(keyword: "立即预订", x: 50, y: 50), OCRRuleItem(keyword: "确定", x: 90, y: 96)]
-                hub.pushNow()
-            }.font(.caption2).buttonStyle(.bordered)
-            Spacer()
+        HStack(spacing: 4) {
+            Text("目标词").font(.caption2)
+            TextField("立即支付", text: $actWordText).textFieldStyle(.roundedBorder).frame(width: 56).font(.caption)
+            Text("X").font(.caption2)
+            TextField("85", text: $actXText).keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 40).font(.caption)
+            Text("Y").font(.caption2)
+            TextField("92", text: $actYText).keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 40).font(.caption)
         }
+        Toggle("有触发词时去点上方触发坐标（不勾则只等不点）", isOn: Binding(get: { hub.config.tapTriggerOnRefresh ?? true }, set: { hub.config.tapTriggerOnRefresh = $0 })).font(.caption2)
 
-        TextField("排除词（有则不点，默认：支付）", text: Binding(get: { hub.config.blockKeywordsText ?? "支付" }, set: { hub.config.blockKeywordsText = $0 }))
-            .font(.subheadline).textFieldStyle(.roundedBorder)
-
-        Picker("开启时机（单A何时开始）", selection: Binding(get: { hub.config.armMode ?? 0 }, set: { hub.config.armMode = $0 })) {
-            Text("立即").tag(0)
-            Text("延时").tag(1)
-            Text("到上方时刻").tag(2)
-        }.pickerStyle(.segmented)
-
-        if (hub.config.armMode ?? 0) == 1 {
-            HStack(spacing: 8) {
-                Text("延时秒数开始单A").font(.caption)
-                TextField("5", text: $armDelayText).keyboardType(.numbersAndPunctuation).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 58).font(.caption)
-                Text("秒").font(.caption2).foregroundColor(.secondary)
+        VStack(spacing: 6) {
+            HStack(spacing: 4) {
+                Text("两次间隔s").font(.caption2)
+                TextField("0", text: $gapSecText).keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 42).font(.caption)
+                Text("抓屏s").font(.caption2)
+                TextField("0.5", text: $scanSecText).keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 42).font(.caption)
                 Spacer()
             }
-        }
-
-        DisclosureGroup("高级参数（数字输入）", isExpanded: $showAdv) {
-            VStack(spacing: 6) {
-                HStack(spacing: 6) {
-                    Text("两次点击间隔(秒，0不限)").font(.caption2).frame(width: 132, alignment: .leading)
-                    TextField("0.5", text: $gapSecText).keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 54)
-                    Spacer()
-                }
-                HStack(spacing: 6) {
-                    Text("抓屏识别间隔(秒)").font(.caption2).frame(width: 132, alignment: .leading)
-                    TextField("1.0", text: $scanSecText).keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 54)
-                    Spacer()
-                }
-                HStack(spacing: 6) {
-                    Text("同词冷却(秒，0不冷却)").font(.caption2).frame(width: 132, alignment: .leading)
-                    TextField("0", text: $cooldownSecText).keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 54)
-                    Spacer()
-                }
-                HStack(spacing: 6) {
-                    Text("每次命中单下间隔(ms)").font(.caption2).frame(width: 132, alignment: .leading)
-                    TextField("120", text: $holdMsText).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 54)
-                    Spacer()
-                }
-                HStack(spacing: 6) {
-                    Text("每次命中连点几下").font(.caption2).frame(width: 132, alignment: .leading)
-                    TextField("1", text: $tapTimesText).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 54)
-                    Spacer()
-                }
+            HStack(spacing: 4) {
+                Text("单下ms").font(.caption2)
+                TextField("200", text: $holdMsText).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 46).font(.caption)
+                Text("连点").font(.caption2)
+                TextField("2", text: $tapTimesText).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 36).font(.caption)
+                Spacer()
             }
-            HStack {
-                Button("保存规则文字") { hub.saveCurrentText() }.font(.caption)
-                Button("保存识别文字") { hub.saveRecognizedText() }.font(.caption).disabled(hub.statusObj.lastRecognized.isEmpty)
-            }
-            ForEach(hub.savedItems) { item in
-                HStack {
-                    Text(item.title).font(.caption).lineLimit(1)
-                    Spacer()
-                    Button("载入") { hub.loadItem(item) }.font(.caption2)
-                    Button("复制") { hub.copyToClipboard(item.text) }.font(.caption2)
-                    Button("删") { hub.deleteItem(item) }.font(.caption2).foregroundColor(.red)
-                }
+            HStack(spacing: 4) {
+                Text("额外排除词(可空)").font(.caption2)
+                TextField("默认空", text: $blockText).font(.caption).textFieldStyle(.roundedBorder)
             }
         }
 
-        Button("开始「单A后实时找字」") { doPreAThenLive(autoClick: true) }
+        HStack(spacing: 8) {
+            Button("保存参数") { saveParamsAction() }.font(.caption).buttonStyle(.bordered)
+            Text(hub.paramSavedNote).font(.caption2).foregroundColor(.green).lineLimit(1)
+            Spacer()
+        }
+
+        Button("开始实时找字（自动点击）") { doStartLiveClick(autoClick: true) }
             .font(.subheadline).buttonStyle(.borderedProminent)
         HStack {
-            Button("跳过单A，只测试规则") { doPreAThenLive(autoClick: false) }.font(.caption2)
+            Button("只识别测试") { doStartLiveClick(autoClick: false) }.font(.caption)
             Spacer()
-            Text(hub.manualSyncResult).font(.caption2).foregroundColor(.secondary).lineLimit(2)
+            Text(hub.manualSyncResult).font(.caption2).foregroundColor(.secondary).lineLimit(1)
         }
     }
 
     @ViewBuilder
-    private var sectionStopAndStatus: some View {
-        Section {
-            Button(action: {
-                hub.stopAll()
-                ble.stopAutoClick()
-            }) {
-                HStack {
-                    Spacer()
-                    Text("停止全部（单A连点 + 实时找字）").font(.system(size: 14, weight: .bold)).foregroundColor(.white)
-                    Spacer()
-                }
-                .padding(.vertical, 6)
+    private var sectionTextAndStatus: some View {
+        Section(header: Text("4. 文字保存（独立）与实时状态")) {
+            HStack(spacing: 8) {
+                Button("保存文字") { collectLiveInputs(); hub.saveRecognizedText() }.font(.caption).buttonStyle(.bordered)
+                Button("复制识别文字") { hub.copyToClipboard(hub.statusObj.lastRecognized.joined(separator: "\n")) }.font(.caption2).buttonStyle(.bordered).disabled(hub.statusObj.lastRecognized.isEmpty)
+                Spacer()
             }
-            .background(Color.red).cornerRadius(8).listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+            Text(hub.textSavedNote).font(.caption2).foregroundColor(.secondary)
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(hub.statusObj.autoClickEffective == true ? "实时找字状态：自动点击" : "实时找字状态：只识别/未开启")
-                    .font(.caption).foregroundColor(hub.statusObj.autoClickEffective == true ? .green : .secondary)
-                Text("抓屏心跳：" + (hub.statusObj.lastFrameAgeSec.map { String(format: "%.1f 秒前收到画面", $0) } ?? "未开启直播") +
-                     " ｜ 指令桥：" + (hub.statusObj.bleReady ? "已连通" : "未连通"))
-                    .font(.caption2).foregroundColor(.secondary)
+            DisclosureGroup("已保存文字记录 (\(hub.savedItems.count) 条)", isExpanded: $showSavedTexts) {
+                ForEach(hub.savedItems) { item in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.text).font(.caption).lineLimit(2)
+                        HStack(spacing: 12) {
+                            Button("复制") { hub.copyToClipboard(item.text) }.font(.caption2)
+                            Button("删除") { hub.deleteItem(item) }.font(.caption2).foregroundColor(.red)
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
                 Text(hub.statusObj.lastHit).font(.caption)
                 Text(hub.statusObj.lastAction).font(.caption).foregroundColor(hub.statusObj.lastAction.contains("安全拦截") ? .orange : .blue)
-                Text("主 App 最近写入蓝牙：" + ble.lastSentCommand).font(.caption2).foregroundColor(.secondary)
+                Text("心跳：" + (hub.statusObj.lastFrameAgeSec.map { String(format: "%.1fs", $0) } ?? "未开抓屏") + " ｜ 桥：" + (hub.statusObj.bleReady ? "通" : "断") + " ｜ 蓝牙：" + ble.lastSentCommand)
+                    .font(.caption2).foregroundColor(.secondary)
             }
         }
     }
-}
 
-
-
-
-
-
-private enum ContentViewTimeText {
-    static func format(_ d: Date) -> String {
+    private static func fmt(_ d: Date) -> String {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss.SSS"
         return f.string(from: d)
