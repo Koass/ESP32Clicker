@@ -3,13 +3,6 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var coordState = CoordState()
 
-    private func percentBinding(_ b: Binding<Double>) -> Binding<String> {
-        Binding(
-            get: { String(format: "%.4g", b.wrappedValue) },
-            set: { b.wrappedValue = min(100.0, max(0.0, Double($0) ?? 0)) }
-        )
-    }
-
     var body: some View {
         TabView {
             HomeMergedView()
@@ -173,6 +166,32 @@ struct HomeMergedView: View {
     var body: some View {
         NavigationView {
             Form {
+                sectionBle
+                sectionTime
+                sectionClick
+                sectionLive
+                sectionRun
+                sectionStatus
+            }
+            .navigationTitle("定时与实时找字")
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成（收起键盘）") { hub.hideKeyboard() }
+                }
+            }
+            .alert("时间设置有误", isPresented: $showAlert) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text("请检查目标时分秒输入，或开启「顺延到明天」。")
+            }
+        }
+        .navigationViewStyle(StackNavigationViewStyle())
+        .onAppear { hub.attachBLE(ble) }
+    }
+
+    @ViewBuilder
+    private var sectionBle: some View {
                 Section(header: Text("统一蓝牙鼠标通道")) {
                     HStack(spacing: 8) {
                         Circle().fill(ble.isChannelReady ? Color.green : Color.orange).frame(width: 9, height: 9)
@@ -188,7 +207,10 @@ struct HomeMergedView: View {
                     }
                     .disabled(!ble.isBluetoothReady)
                 }
+    }
 
+    @ViewBuilder
+    private var sectionTime: some View {
                 Section(header: Text("时间与提前量（定时点击 / 定时开启实时找字共用）")) {
                     TimelineView(.periodic(from: Date(), by: 0.05)) { ctx in
                         Text("现在：" + ContentViewTimeText.format(ctx.date))
@@ -237,7 +259,10 @@ struct HomeMergedView: View {
                     }
                     Toggle("今天已过则顺延到明天", isOn: $ifPassedTomorrow).font(.subheadline)
                 }
+    }
 
+    @ViewBuilder
+    private var sectionClick: some View {
                 Section(header: Text("定时 / 首轮连点模式与参数")) {
                     Picker("模式", selection: $mode) {
                         Text("单A").tag(0)
@@ -258,7 +283,10 @@ struct HomeMergedView: View {
                         Stepper("次数/轮数：\(times)", value: $times, in: 1...10000, step: 5).font(.subheadline)
                     }
                 }
+    }
 
+    @ViewBuilder
+    private var sectionLive: some View {
                 Section(header: Text("实时找字（自动看屏识别文字点击）")) {
                     HStack {
                         Text("规则填空列表（文字 → X,Y 坐标）").font(.caption).foregroundColor(.secondary)
@@ -380,7 +408,10 @@ struct HomeMergedView: View {
                         }
                     }
                 }
+    }
 
+    @ViewBuilder
+    private var sectionRun: some View {
                 Section(header: Text("执行（普通定时连点 与 开启实时找字）")) {
                     HStack(spacing: 8) {
                         Button("立即执行上方连点") { doStartImmediate() }.font(.caption).buttonStyle(.bordered)
@@ -404,7 +435,10 @@ struct HomeMergedView: View {
                     Text(hub.manualSyncResult.isEmpty ? "提示：开启系统直播后，点上方「保存并开启实时找字」即按所选时机执行。" : hub.manualSyncResult)
                         .font(.caption2).foregroundColor(.secondary)
                 }
+    }
 
+    @ViewBuilder
+    private var sectionStatus: some View {
                 Section(header: Text("实时状态回传（切回本页查看）")) {
                     Text(hub.statusObj.autoClickEffective == true ? "扩展当前自动点击：已开启" : "扩展当前自动点击：未开启（只识别不点击）")
                         .font(.subheadline).foregroundColor(hub.statusObj.autoClickEffective == true ? .green : .orange)
@@ -419,23 +453,15 @@ struct HomeMergedView: View {
                         Button("测试点击屏幕中心") { ble.tapAt(xPercent: 50, yPercent: 50) }.font(.caption).buttonStyle(.bordered)
                     }.disabled(!ble.isChannelReady)
                 }
-            }
-            .navigationTitle("定时与实时找字")
-            .toolbar {
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("完成（收起键盘）") { hub.hideKeyboard() }
-                }
-            }
-            .alert("时间设置有误", isPresented: $showAlert) {
-                Button("好", role: .cancel) {}
-            } message: {
-                Text("请检查目标时分秒输入，或开启「顺延到明天」。")
-            }
-        }
-        .navigationViewStyle(StackNavigationViewStyle())
-        .onAppear { hub.attachBLE(ble) }
     }
+
+    private func percentBinding(_ b: Binding<Double>) -> Binding<String> {
+        Binding(
+            get: { String(format: "%.4g", b.wrappedValue) },
+            set: { b.wrappedValue = min(100.0, max(0.0, Double($0) ?? 0)) }
+        )
+    }
+
 }
 
 private enum ContentViewTimeText {
