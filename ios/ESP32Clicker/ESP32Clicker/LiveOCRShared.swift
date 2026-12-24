@@ -10,6 +10,38 @@ struct LiveOCRConfig: Codable {
     var clickIntervalMs: Int = 120
     var peripheralName: String = "ESP32-Mouse"
     var globalClickGapSec: Double? = nil // 两次任意自动点击之间的最小间隔（秒），可选以兼容旧存档
+    // 以下均为新增可选字段，保证旧本地存档 JSON 解码不失败
+    var blockKeywordsText: String? = nil      // 排除词（有支付则不点），nil 时默认 "支付"
+    var armMode: Int? = nil                   // 0=立即开启, 1=延时N秒开启, 2=到目标时刻开启
+    var armDelaySec: Double? = nil            // 延时开启秒数
+    var armTargetEpochMs: Double? = nil       // 目标开启时刻（Unix 毫秒）
+    var armRequestId: Int? = nil              // 每次点击「开启实时找字」生成新编号，扩展据此重新计时
+    var burstBeforeLive: Bool? = nil          // 开启实时找字前是否先执行一轮首轮连点
+    var initialBurstCmd: String? = nil        // 首轮连点指令字符串
+
+    var effectiveBlockKeywordsText: String {
+        blockKeywordsText ?? "支付"
+    }
+
+    var blockKeywordList: [String] {
+        let sep = CharacterSet(charactersIn: "\n\r,，;；、 \t")
+        return effectiveBlockKeywordsText
+            .components(separatedBy: sep)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    var effectiveArmMode: Int {
+        armMode ?? 0
+    }
+
+    var effectiveArmDelaySec: Double {
+        max(0.5, min(300.0, armDelaySec ?? 5.0))
+    }
+
+    var effectiveBurstBeforeLive: Bool {
+        burstBeforeLive ?? false
+    }
 
     var effectiveGlobalClickGapSec: Double {
         max(0.5, min(60.0, globalClickGapSec ?? 3.0))

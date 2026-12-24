@@ -1,6 +1,23 @@
 import SwiftUI
 
-// 跨页面共享的坐标 A / B 百分比配置
+struct ContentView: View {
+    @StateObject private var coordState = CoordState()
+
+    var body: some View {
+        TabView {
+            HomeMergedView()
+                .tabItem { Label("首页", systemImage: "clock.fill") }
+
+            CoordView()
+                .tabItem { Label("坐标点击", systemImage: "scope") }
+
+            DeviceLogView()
+                .tabItem { Label("设备日志", systemImage: "antenna.radiowaves.left.and.right") }
+        }
+        .environmentObject(coordState)
+    }
+}
+
 final class CoordState: ObservableObject {
     @Published var x1: String = "50.0"
     @Published var y1: String = "50.0"
@@ -22,54 +39,28 @@ struct PositionPreset: Identifiable, Codable {
     var y: Double
 }
 
-struct ContentView: View {
-    @StateObject private var ocrVM = OCRViewModel()
-    @StateObject private var coordState = CoordState()
-
-    var body: some View {
-        TabView {
-            TimeHomeView()
-                .tabItem { Label("定时点击", systemImage: "clock.fill") }
-
-            CoordView()
-                .tabItem { Label("坐标点击", systemImage: "scope") }
-
-            OCRTabView()
-                .tabItem { Label("文字识别", systemImage: "text.viewfinder") }
-
-            DeviceLogView()
-                .tabItem { Label("设备日志", systemImage: "antenna.radiowaves.left.and.right") }
-
-            LiveScreenOCRView()
-                .tabItem { Label("实时找字", systemImage: "eye.fill") }
-        }
-        .environmentObject(ocrVM)
-        .environmentObject(coordState)
-    }
-}
-
-// MARK: - 页签 1：定时点击（时间放最上面）
-
-struct TimeHomeView: View {
+struct HomeMergedView: View {
     @EnvironmentObject var ble: BLEController
     @EnvironmentObject var coordState: CoordState
+    @ObservedObject private var hub = LiveOCRSyncHub.shared
 
     @State private var targetHour: String = "20"
     @State private var targetMin: String = "00"
     @State private var targetSec: String = "00"
     @State private var targetMs: String = "0"
-    @State private var earlyMsText: String = "0" // 提前量(ms)，正数提前触发，负数延后
-    @State private var aOnlyTimes: Int = 3       // 先单独点 A 的次数
+    @State private var earlyMsText: String = "0"
     @State private var ifPassedTomorrow: Bool = true
-    @State private var mode: Int = 0             // 0=单A 1=A↔B 2=先A后AB 3=当前光标
+    @State private var mode: Int = 0
+    @State private var aOnlyTimes: Int = 3
     @State private var intervalMs: Double = 100
     @State private var infinite: Bool = false
     @State private var times: Int = 10
+    @State private var armDelaySec: Double = 5
+    @State private var showSaved = false
     @State private var showAlert = false
 
     private var earlyMsClamped: Int64 {
-        let raw = Int64(earlyMsText) ?? 0
-        return min(60000, max(-5000, raw))
+        min(60000, max(-5000, Int64(earlyMsText) ?? 0))
     }
 
     private func computeTargetMs() -> Int64? {
@@ -101,56 +92,92 @@ struct TimeHomeView: View {
         targetMs = String((Int(round(Double(c.nanosecond ?? 0) / 1_000_000.0))) % 1000)
     }
 
+    private var unifiedStatusText: String {
+        if ble.isChannelReady && hub.statusObj.bleReady { return "鼠标已连接：普通控制与实时找字共用此蓝牙链路" }
+        if hub.statusObj.bleReady { return "实时通道已连鼠标（普通控制可点「连接鼠标」接入）" }
+        if ble.isChannelReady { return "App 已连接鼠标（扩展点击通道正在接入...）" }
+        return "鼠标未连接：点下方「连接鼠标」一次，两处功能共用"
+    }
+
+    private var modeSummaryText: String {
+        let a = coordState.aPair, b = coordState.bPair
+        switch mode {
+        case 0: return String(format: "只在点 A 连点：(%.1f%%, %.1f%%)", a.0, a.1)
+        case 1: return String(format: "A↔B 交替：(%.1f%%,%.1f%%) ↔ (%.1f%%,%.1f%%)", a.0, a.1, b.0, b.1)
+        case 2: return "先只点 A \(aOnlyTimes) 次，随后点 B 并进入 A↔B 循环"
+        default: return "在当前圆形光标停留处点击"
+        }
+    }
+
+    private func buildBurstCmd() -> String {
+        let a = coordState.aPair, b = coordState.bPair
+        let x1 = BLEController.percentToRaw(a.0), y1 = BLEController.percentToRaw(a.1)
+        let x2 = BLEController.percentToRaw(b.0), y2 = BLEController.percentToRaw(b.1)
+        let iv = Int(intervalMs)
+        let rounds = infinite ? 10 : max(1, times)
+        switch mode {
+        case 0: return "AUTOAT \(x1) \(y1) \(max(30, iv)) \(rounds)"
+        case 1: return "DUAL \(x1) \(y1) \(x2) \(y2) \(max(80, iv)) \(rounds)"
+        case 2: return "ABSEQ \(x1) \(y1) \(x2) \(y2) \(max(80, iv)) \(aOnlyTimes) \(rounds)"
+        default: return "AUTO \(max(30, iv)) \(rounds)"
+        }
+    }
+
     private func doStartImmediate() {
         let tCount = infinite ? 0 : times
-        let a = coordState.aPair
-        let b = coordState.bPair
-        if mode == 0 {
-            ble.startPositionAutoClick(xPercent: a.0, yPercent: a.1, intervalMs: Int(intervalMs), times: tCount)
-        } else if mode == 1 {
-            ble.startDualClick(x1Percent: a.0, y1Percent: a.1, x2Percent: b.0, y2Percent: b.1, intervalMs: Int(intervalMs), rounds: tCount)
-        } else if mode == 2 {
-            ble.startABSequence(x1Percent: a.0, y1Percent: a.1, x2Percent: b.0, y2Percent: b.1,
-                                intervalMs: Int(intervalMs), aOnlyCount: aOnlyTimes, abRounds: tCount)
-        } else {
-            ble.startAutoClick(intervalMs: Int(intervalMs), times: tCount)
+        let a = coordState.aPair, b = coordState.bPair
+        switch mode {
+        case 0: ble.startPositionAutoClick(xPercent: a.0, yPercent: a.1, intervalMs: Int(intervalMs), times: tCount)
+        case 1: ble.startDualClick(x1Percent: a.0, y1Percent: a.1, x2Percent: b.0, y2Percent: b.1, intervalMs: Int(intervalMs), rounds: tCount)
+        case 2: ble.startABSequence(x1Percent: a.0, y1Percent: a.1, x2Percent: b.0, y2Percent: b.1, intervalMs: Int(intervalMs), aOnlyCount: aOnlyTimes, abRounds: tCount)
+        default: ble.startAutoClick(intervalMs: Int(intervalMs), times: tCount)
         }
     }
 
     private func doStartScheduled() {
-        guard let actualMs = computeActualFireMs() else {
-            showAlert = true
-            return
-        }
+        guard let actualMs = computeActualFireMs() else { showAlert = true; return }
         let tCount = infinite ? 0 : times
-        let a = coordState.aPair
-        let b = coordState.bPair
-        // 传入固件的 actualMs 已扣除提前量，由 ESP32 在该实际时刻准点触发
-        if mode == 0 {
-            ble.startTimeSyncedClick(targetEpochMs: actualMs, intervalMs: Int(intervalMs), times: tCount, usePosition: true, xPercent: a.0, yPercent: a.1, resyncBefore: true)
-        } else if mode == 1 {
-            ble.startTimeSyncedDualClick(targetEpochMs: actualMs, intervalMs: Int(intervalMs), rounds: tCount, x1Percent: a.0, y1Percent: a.1, x2Percent: b.0, y2Percent: b.1, resyncBefore: true)
-        } else if mode == 2 {
-            ble.startTimeSyncedABSequence(targetEpochMs: actualMs, intervalMs: Int(intervalMs), aOnlyCount: aOnlyTimes, abRounds: tCount, x1Percent: a.0, y1Percent: a.1, x2Percent: b.0, y2Percent: b.1, resyncBefore: true)
-        } else {
-            ble.startTimeSyncedClick(targetEpochMs: actualMs, intervalMs: Int(intervalMs), times: tCount, usePosition: false, xPercent: 0, yPercent: 0, resyncBefore: true)
+        let a = coordState.aPair, b = coordState.bPair
+        switch mode {
+        case 0: ble.startTimeSyncedClick(targetEpochMs: actualMs, intervalMs: Int(intervalMs), times: tCount, usePosition: true, xPercent: a.0, yPercent: a.1, resyncBefore: true)
+        case 1: ble.startTimeSyncedDualClick(targetEpochMs: actualMs, intervalMs: Int(intervalMs), rounds: tCount, x1Percent: a.0, y1Percent: a.1, x2Percent: b.0, y2Percent: b.1, resyncBefore: true)
+        case 2: ble.startTimeSyncedABSequence(targetEpochMs: actualMs, intervalMs: Int(intervalMs), aOnlyCount: aOnlyTimes, abRounds: tCount, x1Percent: a.0, y1Percent: a.1, x2Percent: b.0, y2Percent: b.1, resyncBefore: true)
+        default: ble.startTimeSyncedClick(targetEpochMs: actualMs, intervalMs: Int(intervalMs), times: tCount, usePosition: false, xPercent: 0, yPercent: 0, resyncBefore: true)
         }
+    }
+
+    private func doArmLive() {
+        let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+        let targetActual = computeActualFireMs() ?? (nowMs + 5000)
+        let modeVal = hub.config.armMode ?? 0
+        hub.armLiveNow(
+            mode: modeVal,
+            delaySec: armDelaySec,
+            targetActualMs: modeVal == 2 ? targetActual : nowMs,
+            burstCmd: buildBurstCmd(),
+            burstEnabled: (modeVal != 0) && hub.config.effectiveBurstBeforeLive
+        )
     }
 
     var body: some View {
         NavigationView {
             Form {
-                Section(header: Text("当前时间 / 目标时刻（含提前点击量）")) {
+                Section(header: Text("统一蓝牙鼠标通道")) {
+                    HStack(spacing: 8) {
+                        Circle().fill((ble.isChannelReady || hub.statusObj.bleReady) ? Color.green : Color.orange).frame(width: 9, height: 9)
+                        Text(unifiedStatusText).font(.caption)
+                    }
+                    HStack(spacing: 8) {
+                        Button("连接鼠标") { ble.startScanning(); hub.testAction("ble_start") }.font(.caption).buttonStyle(.borderedProminent)
+                        Button("断开共用") { ble.disconnect(); hub.testAction("ble_stop") }.font(.caption).buttonStyle(.bordered)
+                        Button("重连链路") { ble.startScanning(); hub.testAction("ble_reconnect") }.font(.caption).buttonStyle(.bordered)
+                    }
+                }
+
+                Section(header: Text("时间与提前量（定时点击 / 定时开启实时找字共用）")) {
                     TimelineView(.periodic(from: Date(), by: 0.05)) { ctx in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("现在：" + ContentViewTimeText.format(ctx.date))
-                                .font(.system(size: 19, weight: .semibold, design: .monospaced))
-                            if ble.isScheduledWaiting && ble.scheduledTargetEpochMs > 0 {
-                                let remain = Double(ble.scheduledTargetEpochMs) / 1000.0 - ctx.date.timeIntervalSince1970
-                                Text(remain > 0 ? String(format: "距实际触发还剩 %.2f 秒", remain) : "正在触发...")
-                                    .font(.caption).foregroundColor(.orange)
-                            }
-                        }
+                        Text("现在：" + ContentViewTimeText.format(ctx.date))
+                            .font(.system(size: 19, weight: .semibold, design: .monospaced))
                     }
                     HStack(spacing: 5) {
                         TextField("时", text: $targetHour).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 46)
@@ -160,7 +187,7 @@ struct TimeHomeView: View {
                         TextField("秒", text: $targetSec).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 46)
                         Text("+")
                         TextField("ms", text: $targetMs).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 54)
-                        Text("毫秒").font(.caption).foregroundColor(.secondary)
+                        Text("ms").font(.caption2).foregroundColor(.secondary)
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -175,13 +202,9 @@ struct TimeHomeView: View {
                             Button("20:00") { targetHour="20"; targetMin="00"; targetSec="00"; targetMs="0"; ifPassedTomorrow=true }.buttonStyle(.bordered).font(.caption)
                         }
                     }
-
                     HStack(spacing: 8) {
                         Text("提前量：").font(.subheadline)
-                        TextField("0", text: $earlyMsText)
-                            .keyboardType(.numbersAndPunctuation)
-                            .multilineTextAlignment(.center)
-                            .textFieldStyle(.roundedBorder).frame(width: 62)
+                        TextField("0", text: $earlyMsText).keyboardType(.numbersAndPunctuation).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 60)
                         Text("ms").font(.caption).foregroundColor(.secondary)
                         Spacer()
                         Button("0") { earlyMsText = "0" }.font(.caption2).buttonStyle(.bordered)
@@ -190,110 +213,155 @@ struct TimeHomeView: View {
                         Button("200") { earlyMsText = "200" }.font(.caption2).buttonStyle(.bordered)
                     }
                     HStack {
-                        Text(earlyMsClamped >= 0
-                             ? "提前 \(earlyMsClamped) ms 触发（正数提前，负数延后）"
-                             : "延后 \(-earlyMsClamped) ms 触发")
-                            .font(.caption2).foregroundColor(.secondary)
+                        Text(earlyMsClamped >= 0 ? "提前 \(earlyMsClamped)ms" : "延后 \(-earlyMsClamped)ms").font(.caption2).foregroundColor(.secondary)
                         Spacer()
-                        if let fireMs = computeActualFireMs() {
-                            Text("实际触发 " + ContentViewTimeText.format(Date(timeIntervalSince1970: Double(fireMs) / 1000.0)))
-                                .font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundColor(.blue)
+                        if let f = computeActualFireMs() {
+                            Text("实际时刻 " + ContentViewTimeText.format(Date(timeIntervalSince1970: Double(f)/1000.0)))
+                                .font(.system(size: 11, design: .monospaced)).foregroundColor(.blue)
                         }
                     }
                     Toggle("今天已过则顺延到明天", isOn: $ifPassedTomorrow).font(.subheadline)
                 }
 
-                Section(header: Text("点击模式与参数")) {
+                Section(header: Text("定时 / 首轮连点模式与参数")) {
                     Picker("模式", selection: $mode) {
                         Text("单A").tag(0)
                         Text("A↔B").tag(1)
                         Text("先A后AB").tag(2)
                         Text("光标").tag(3)
-                    }
-                    .pickerStyle(.segmented)
-
-                    if mode == 0 {
-                        Text(String(format: "只在点 A 位置连点：X %.1f%%，Y %.1f%%", coordState.aPair.0, coordState.aPair.1)).font(.caption).foregroundColor(.secondary)
-                    } else if mode == 1 {
-                        Text(String(format: "A↔B 交替：A(%.1f%%,%.1f%%) ↔ B(%.1f%%,%.1f%%)", coordState.aPair.0, coordState.aPair.1, coordState.bPair.0, coordState.bPair.1)).font(.caption).foregroundColor(.secondary)
-                    } else if mode == 2 {
-                        Text(String(format: "先只点 A 共 %d 次，随后接着点 B，再进入 A↔B 循环", aOnlyTimes)).font(.caption).foregroundColor(.secondary)
-                    } else {
-                        Text("在当前圆形光标停留处点击").font(.caption).foregroundColor(.secondary)
-                    }
-
+                    }.pickerStyle(.segmented)
+                    Text(modeSummaryText).font(.caption).foregroundColor(.secondary)
                     if mode == 2 {
                         Stepper("先单独点 A：\(aOnlyTimes) 次", value: $aOnlyTimes, in: 1...500, step: 1).font(.subheadline)
                     }
-
                     HStack {
                         Text("间隔 \(Int(intervalMs))ms").font(.subheadline)
                         Slider(value: $intervalMs, in: 80...1000, step: 10)
                     }
-                    Toggle(infiniteLabel, isOn: $infinite).font(.subheadline)
+                    Toggle("无限循环直到手动停止", isOn: $infinite).font(.subheadline)
                     if !infinite {
-                        Stepper(timesLabel, value: $times, in: 1...10000, step: 5).font(.subheadline)
+                        Stepper("次数/轮数：\(times)", value: $times, in: 1...10000, step: 5).font(.subheadline)
                     }
                 }
 
-                Section {
+                Section(header: Text("实时找字（自动看屏识别文字点击）")) {
                     HStack {
-                        Circle().fill(ble.clockSynced ? Color.green : Color.gray).frame(width: 8, height: 8)
-                        Text(ble.clockSyncStatus).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                        Text("目标关键词（自动保存输入）").font(.caption).foregroundColor(.secondary)
                         Spacer()
-                        Button("对时") { ble.syncClockWithDevice() }.font(.caption).disabled(!ble.isChannelReady || ble.isSyncingClock)
+                        SystemBroadcastPickerBox().frame(width: 42, height: 42)
+                        Button("收起键盘") { hub.hideKeyboard() }.font(.caption)
                     }
-                    Button("立即开始（当前模式）") { doStartImmediate() }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!ble.isChannelReady)
-                    Button(earlyMsClamped != 0 ? "到目标时刻准时执行（按提前量触发）" : "到目标时刻准时执行") { doStartScheduled() }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!ble.isChannelReady)
+                    TextEditor(text: $hub.config.keywordsText).frame(minHeight: 52, maxHeight: 72)
+                    TextField("排除词（有则不点目标，默认：支付）", text: Binding(get: { hub.config.blockKeywordsText ?? "支付" }, set: { hub.config.blockKeywordsText = $0 }))
+                        .font(.subheadline).textFieldStyle(.roundedBorder)
+                    Text("规则：屏幕里只要出现排除词（如「支付」），就跳过点击你的目标词（如「确认」）。").font(.caption2).foregroundColor(.orange)
+                    Toggle("实时自动点击（关闭则只识别）", isOn: Binding(get: { hub.config.autoClick }, set: { hub.config.autoClick = $0; hub.pushNow() })).font(.subheadline)
+                    Picker("开启时机", selection: Binding(get: { hub.config.armMode ?? 0 }, set: { hub.config.armMode = $0 })) {
+                        Text("立即开启").tag(0)
+                        Text("延时开启").tag(1)
+                        Text("定时开启").tag(2)
+                    }.pickerStyle(.segmented)
 
-                    Button(action: { ble.stopAutoClick() }) {
-                        HStack {
-                            Spacer()
-                            Text("停止所有点击").fontWeight(.bold).foregroundColor(.white)
-                            Spacer()
+                    if (hub.config.armMode ?? 0) != 0 {
+                        VStack(spacing: 6) {
+                            if (hub.config.armMode ?? 0) == 1 {
+                                HStack {
+                                    Text("延时 \(Int(armDelaySec))s 开启").font(.caption)
+                                    Slider(value: $armDelaySec, in: 1...60, step: 1)
+                                }
+                            } else {
+                                Text("将在上方「实际时刻」自动开启实时点击（到点前只识别不点击）").font(.caption2).foregroundColor(.secondary)
+                            }
+                            Toggle("开启前先执行一轮上方连点任务", isOn: Binding(get: { hub.config.effectiveBurstBeforeLive }, set: { hub.config.burstBeforeLive = $0 })).font(.caption)
                         }
-                        .padding(.vertical, 4)
                     }
-                    .background(Color.red)
-                    .cornerRadius(8)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+
+                    DisclosureGroup("高级间隔与文字收藏", isExpanded: $showSaved) {
+                        VStack(spacing: 6) {
+                            HStack {
+                                Text("两次自动点击间隔 \(String(format: "%.1f", hub.config.globalClickGapSec ?? 3.0))s").font(.caption)
+                                Slider(value: Binding(get: { hub.config.globalClickGapSec ?? 3.0 }, set: { hub.config.globalClickGapSec = $0 }), in: 0.5...20, step: 0.5)
+                            }
+                            HStack {
+                                Text("抓屏间隔 \(String(format: "%.1f", hub.config.intervalSec))s").font(.caption)
+                                Slider(value: Binding(get: { hub.config.intervalSec }, set: { hub.config.intervalSec = $0 }), in: 0.5...3.0, step: 0.1)
+                            }
+                            HStack {
+                                Text("同词冷却 \(Int(hub.config.cooldownSec))s").font(.caption)
+                                Slider(value: Binding(get: { hub.config.cooldownSec }, set: { hub.config.cooldownSec = $0 }), in: 1...15, step: 1)
+                            }
+                            HStack {
+                                Text("单下间隔 \(hub.config.clickIntervalMs)ms").font(.caption)
+                                Slider(value: Binding(get: { Double(hub.config.clickIntervalMs) }, set: { hub.config.clickIntervalMs = Int($0) }), in: 50...1000, step: 50)
+                            }
+                            Stepper("每次命中点 \(hub.config.clickTimes) 下", value: Binding(get: { hub.config.clickTimes }, set: { hub.config.clickTimes = $0 }), in: 1...10).font(.caption)
+                        }
+                        HStack {
+                            Button("保存当前文字") { hub.saveCurrentText() }.font(.caption)
+                            Button("保存识别文字") { hub.saveRecognizedText() }.font(.caption).disabled(hub.statusObj.lastRecognized.isEmpty)
+                        }
+                        ForEach(hub.savedItems) { item in
+                            HStack {
+                                Text(item.title).font(.caption).lineLimit(1)
+                                Spacer()
+                                Button("载入") { hub.loadItem(item) }.font(.caption2)
+                                Button("复制") { hub.copyToClipboard(item.text) }.font(.caption2)
+                                Button("删") { hub.deleteItem(item) }.font(.caption2).foregroundColor(.red)
+                            }
+                        }
+                    }
                 }
 
-                if !ble.isChannelReady {
-                    Section {
-                        HStack {
-                            Text("控制通道未连接").font(.caption).foregroundColor(.orange)
-                            Spacer()
-                            Button("去连接 ESP32") {
-                                if ble.isScanning { ble.stopScan() }
-                                ble.startScanning()
-                            }.font(.caption)
-                        }
+                Section(header: Text("执行（普通定时连点 与 开启实时找字）")) {
+                    HStack(spacing: 8) {
+                        Button("立即执行上方连点") { doStartImmediate() }.font(.caption).buttonStyle(.bordered)
+                        Button("到目标时刻定时连点") { doStartScheduled() }.font(.caption).buttonStyle(.borderedProminent)
                     }
+                    .disabled(!ble.isChannelReady)
+
+                    Button("保存并开启实时找字（按上方开启时机）") { doArmLive() }
+                        .buttonStyle(.borderedProminent)
+
+                    HStack {
+                        Button("暂停实时自动点击") { hub.pauseLiveClick() }.font(.caption)
+                        Spacer()
+                        Button("停止所有点击") {
+                            hub.stopAll()
+                            ble.stopAutoClick()
+                        }.font(.caption).fontWeight(.bold).foregroundColor(.white)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(Color.red).cornerRadius(8)
+                    }
+                    Text(hub.manualSyncResult.isEmpty ? "提示：开启系统直播后，点上方「保存并开启实时找字」即按所选时机执行。" : hub.manualSyncResult)
+                        .font(.caption2).foregroundColor(.secondary)
+                }
+
+                Section(header: Text("实时状态回传（切回本页查看）")) {
+                    Text(hub.statusObj.autoClickEffective == true ? "扩展当前自动点击：已开启" : "扩展当前自动点击：未开启（只识别不点击）")
+                        .font(.subheadline).foregroundColor(hub.statusObj.autoClickEffective == true ? .green : .orange)
+                    Text("抓屏心跳：" + (hub.statusObj.lastFrameAgeSec.map { String(format: "%.1f 秒前收到画面", $0) } ?? "未收到画面"))
+                        .font(.caption2).foregroundColor((hub.statusObj.lastFrameAgeSec ?? 99) < 5 ? .green : .orange)
+                    Text("扩展蓝牙：" + (hub.statusObj.bleDetail ?? (hub.statusObj.bleReady ? "已就绪" : "未连接"))).font(.caption2)
+                    Text("扩展关键词：" + (hub.statusObj.keywordsEffective?.replacingOccurrences(of: "\n", with: "/") ?? "未同步")).font(.caption2)
+                    Text(hub.statusObj.lastHit).font(.subheadline)
+                    Text(hub.statusObj.lastAction).font(.caption).foregroundColor(hub.statusObj.lastAction.contains("安全拦截") ? .orange : .blue)
+                    Text("最近指令：" + (hub.statusObj.lastSentCmd ?? "无")).font(.caption2).foregroundColor(.secondary)
                 }
             }
-            .navigationTitle("定时点击")
+            .navigationTitle("定时与实时找字")
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成（收起键盘）") { hub.hideKeyboard() }
+                }
+            }
             .alert("时间设置有误", isPresented: $showAlert) {
                 Button("好", role: .cancel) {}
             } message: {
-                Text("请检查时分秒输入（0~23 时、0~59 分秒），或开启「顺延到明天」。")
+                Text("请检查目标时分秒输入，或开启「顺延到明天」。")
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())
-    }
-
-    private var infiniteLabel: String {
-        return mode == 2 ? "随后 AB 阶段无限轮循环" : "无限循环直到手动停止"
-    }
-
-    private var timesLabel: String {
-        if mode == 2 { return "随后 AB 轮数 \(times) 轮（1轮=A+B）" }
-        if mode == 1 { return "轮数 \(times) 轮（1轮=A+B）" }
-        return "点击次数 \(times) 次"
     }
 }
 
@@ -305,12 +373,9 @@ private enum ContentViewTimeText {
     }
 }
 
-// MARK: - 页签 2：坐标点击（点 A / 点 B 精简版）
-
 struct CoordView: View {
     @EnvironmentObject var ble: BLEController
     @EnvironmentObject var coordState: CoordState
-    @EnvironmentObject var ocrVM: OCRViewModel
 
     @State private var dualInterval: Double = 200
     @State private var rounds: Int = 5
@@ -343,26 +408,18 @@ struct CoordView: View {
                         TextField("Y%", text: $coordState.y1).keyboardType(.decimalPad).textFieldStyle(.roundedBorder).frame(width: 64)
                         Text("%").font(.caption).foregroundColor(.secondary)
                         Spacer()
-                        Button("单击") { ble.tapAt(xPercent: coordState.aPair.0, yPercent: coordState.aPair.1) }
-                            .buttonStyle(.borderedProminent).font(.footnote)
-                            .disabled(!ble.isChannelReady)
+                        Button("单击 A") { ble.tapAt(xPercent: coordState.aPair.0, yPercent: coordState.aPair.1) }
+                            .buttonStyle(.borderedProminent).font(.footnote).disabled(!ble.isChannelReady)
                     }
                     HStack { Text("X").font(.caption2); Slider(value: x1Binding, in: 0...100, step: 0.1) }
                     HStack { Text("Y").font(.caption2); Slider(value: y1Binding, in: 0...100, step: 0.1) }
                     HStack {
-                        Button("移动光标到 A") { ble.moveAt(xPercent: coordState.aPair.0, yPercent: coordState.aPair.1) }
-                            .buttonStyle(.bordered).font(.caption)
-                            .disabled(!ble.isChannelReady)
+                        Button("只移动光标到 A") { ble.moveAt(xPercent: coordState.aPair.0, yPercent: coordState.aPair.1) }
+                            .buttonStyle(.bordered).font(.caption).disabled(!ble.isChannelReady)
                         Spacer()
-                        Button("填入 OCR 选中文字") {
-                            if let item = ocrVM.selectedItem {
-                                let p = ocrVM.finalPercents(for: item)
-                                coordState.x1 = String(format: "%.2f", p.0)
-                                coordState.y1 = String(format: "%.2f", p.1)
-                            }
-                        }
-                        .font(.caption)
-                        .disabled(ocrVM.selectedItem == nil)
+                        Button("复制 A 到 B") {
+                            coordState.x2 = coordState.x1; coordState.y2 = coordState.y1
+                        }.font(.caption)
                     }
                 }
 
@@ -375,20 +432,13 @@ struct CoordView: View {
                         Text("%").font(.caption).foregroundColor(.secondary)
                         Spacer()
                         Button("单击 B") { ble.tapAt(xPercent: coordState.bPair.0, yPercent: coordState.bPair.1) }
-                            .buttonStyle(.bordered).font(.footnote)
-                            .disabled(!ble.isChannelReady)
+                            .buttonStyle(.bordered).font(.footnote).disabled(!ble.isChannelReady)
                     }
                     HStack { Text("X").font(.caption2); Slider(value: x2Binding, in: 0...100, step: 0.1) }
                     HStack { Text("Y").font(.caption2); Slider(value: y2Binding, in: 0...100, step: 0.1) }
                     HStack {
-                        Button("填入 OCR 到 B") {
-                            if let item = ocrVM.selectedItem {
-                                let p = ocrVM.finalPercents(for: item)
-                                coordState.x2 = String(format: "%.2f", p.0)
-                                coordState.y2 = String(format: "%.2f", p.1)
-                            }
-                        }.font(.caption)
-                        .disabled(ocrVM.selectedItem == nil)
+                        Button("只移动光标到 B") { ble.moveAt(xPercent: coordState.bPair.0, yPercent: coordState.bPair.1) }
+                            .buttonStyle(.bordered).font(.caption).disabled(!ble.isChannelReady)
                         Spacer()
                         Button("A ↔ B 交换") {
                             let x = coordState.x1, y = coordState.y1
@@ -398,7 +448,7 @@ struct CoordView: View {
                     }
                 }
 
-                Section(header: Text("执行（单点 A 连点 / A→B 双坐标）")) {
+                Section(header: Text("执行（顺序点 A→B / A↔B 交替连点）")) {
                     HStack {
                         Text("双点间隔 \(Int(dualInterval))ms").font(.subheadline)
                         Slider(value: $dualInterval, in: 80...2000, step: 10)
@@ -413,16 +463,13 @@ struct CoordView: View {
                                                x2Percent: coordState.bPair.0, y2Percent: coordState.bPair.1,
                                                intervalMs: Int(dualInterval), rounds: 1)
                         }.font(.caption).buttonStyle(.bordered)
-
                         Button("A↔B 交替连点") {
                             ble.startDualClick(x1Percent: coordState.aPair.0, y1Percent: coordState.aPair.1,
                                                x2Percent: coordState.bPair.0, y2Percent: coordState.bPair.1,
                                                intervalMs: Int(dualInterval), rounds: infiniteDual ? 0 : rounds)
                         }.font(.caption).buttonStyle(.borderedProminent)
-
                         Button("停止") { ble.stopAutoClick() }.font(.caption).buttonStyle(.bordered).foregroundColor(.red)
-                    }
-                    .disabled(!ble.isChannelReady)
+                    }.disabled(!ble.isChannelReady)
                 }
 
                 Section {
@@ -437,10 +484,7 @@ struct CoordView: View {
                                 Text(p.name).font(.caption)
                                 Spacer()
                                 Button("载入A") { coordState.x1 = String(format: "%.2f", p.x); coordState.y1 = String(format: "%.2f", p.y) }.font(.caption2)
-                                Button("删") {
-                                    presets.removeAll { $0.id == p.id }
-                                    save()
-                                }.font(.caption2).foregroundColor(.red)
+                                Button("删") { presets.removeAll { $0.id == p.id }; save() }.font(.caption2).foregroundColor(.red)
                             }
                         }
                     }
@@ -464,105 +508,6 @@ struct CoordView: View {
         }
     }
 }
-
-// MARK: - 页签 3：文字识别 OCR
-
-struct OCRTabView: View {
-    @EnvironmentObject var ble: BLEController
-    @EnvironmentObject var ocrVM: OCRViewModel
-    @EnvironmentObject var coordState: CoordState
-    @State private var showPicker = false
-    @State private var delaySec: Int = 5
-
-    var body: some View {
-        NavigationView {
-            Form {
-                Section(header: Text("导入屏幕截图")) {
-                    HStack(spacing: 10) {
-                        Button("粘贴截图识别") { ocrVM.pasteFromClipboard() }
-                            .buttonStyle(.borderedProminent).font(.footnote)
-                        Button("相册选图") { showPicker = true }
-                            .buttonStyle(.bordered).font(.footnote)
-                    }
-                    .sheet(isPresented: $showPicker) {
-                        ImagePickerSheet(onPick: { img in ocrVM.recognize(image: img) },
-                                         onDismiss: { showPicker = false })
-                    }
-                    HStack {
-                        if ocrVM.isProcessing { ProgressView().padding(.trailing, 4) }
-                        Text(ocrVM.statusText).font(.caption).foregroundColor(.secondary)
-                    }
-                    if let img = ocrVM.sourceImage {
-                        Image(uiImage: img).resizable().scaledToFit().frame(maxHeight: 100)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .cornerRadius(6)
-                    }
-                    TextField("关键词筛选（如：领取 / 购买 / 确定）", text: $ocrVM.keyword)
-                        .font(.subheadline).textFieldStyle(.roundedBorder)
-                    Text("请用电源+音量上键截全屏图，不要裁剪，坐标才准确。")
-                        .font(.caption2).foregroundColor(.secondary)
-                }
-
-                Section(header: Text("对选中的文字执行")) {
-                    if let sel = ocrVM.selectedItem {
-                        let p = ocrVM.finalPercents(for: sel)
-                        Text("「\(sel.text)」 (\(String(format: "%.1f", p.0))%, \(String(format: "%.1f", p.1))%)")
-                            .font(.subheadline).fontWeight(.medium)
-                        HStack {
-                            Button("X-1") { ocrVM.fineOffsetX -= 1 }.font(.caption2).buttonStyle(.bordered)
-                            Button("X+1") { ocrVM.fineOffsetX += 1 }.font(.caption2).buttonStyle(.bordered)
-                            Button("Y-1") { ocrVM.fineOffsetY -= 1 }.font(.caption2).buttonStyle(.bordered)
-                            Button("Y+1") { ocrVM.fineOffsetY += 1 }.font(.caption2).buttonStyle(.bordered)
-                            Button("清零") { ocrVM.fineOffsetX = 0; ocrVM.fineOffsetY = 0 }.font(.caption2).buttonStyle(.bordered)
-                        }
-                        HStack {
-                            Button("移动光标") { ble.moveAt(xPercent: p.0, yPercent: p.1) }.font(.caption).buttonStyle(.bordered)
-                            Button("点此文字") { ble.tapAt(xPercent: p.0, yPercent: p.1) }.font(.caption).buttonStyle(.borderedProminent)
-                            Spacer()
-                            Button("设为坐标 A") { coordState.x1 = String(format: "%.2f", p.0); coordState.y1 = String(format: "%.2f", p.1) }.font(.caption)
-                            Button("设为坐标 B") { coordState.x2 = String(format: "%.2f", p.0); coordState.y2 = String(format: "%.2f", p.1) }.font(.caption)
-                        }
-                        .disabled(!ble.isChannelReady)
-                        .opacity(!ble.isChannelReady ? 0.5 : 1.0)
-
-                        Stepper("延时 \(delaySec) 秒后点此文字", value: $delaySec, in: 1...60, step: 1).font(.subheadline)
-                        Button("设定延时点击（点完去切 App）") {
-                            let targetMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded()) + Int64(delaySec * 1000)
-                            ble.startTimeSyncedClick(targetEpochMs: targetMs, intervalMs: 200, times: 1,
-                                                     usePosition: true, xPercent: p.0, yPercent: p.1, resyncBefore: false)
-                        }
-                        .buttonStyle(.bordered).font(.caption)
-                        .disabled(!ble.isChannelReady)
-                    } else {
-                        Text("暂无选中文字").font(.caption).foregroundColor(.secondary)
-                    }
-                }
-
-                Section(header: Text("候选文字（点击选中）")) {
-                    if ocrVM.filteredItems.isEmpty {
-                        Text("空").font(.caption).foregroundColor(.secondary)
-                    }
-                    ForEach(Array(ocrVM.filteredItems.prefix(60))) { item in
-                        Button(action: { ocrVM.selectedID = item.id }) {
-                            HStack {
-                                Text(item.text).font(.subheadline)
-                                    .foregroundColor(ocrVM.selectedItem?.id == item.id ? .blue : .primary)
-                                    .lineLimit(1)
-                                Spacer()
-                                Text(String(format: "%.0f%%,%.0f%%", item.xPercent, item.yPercent))
-                                    .font(.caption2).foregroundColor(.secondary)
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("文字识别")
-        }
-        .navigationViewStyle(StackNavigationViewStyle())
-    }
-}
-
-// MARK: - 页签 4：设备连接、配对恢复与日志
 
 struct DeviceLogView: View {
     @EnvironmentObject var ble: BLEController

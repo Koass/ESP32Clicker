@@ -36,6 +36,7 @@ final class BLECommandClient: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     }
 
     private var targetNameStorage = "ESP32-Mouse"
+    private var manualStopped = false
 
     func setPeripheralName(_ name: String) {
         queue.async { [weak self] in
@@ -54,7 +55,34 @@ final class BLECommandClient: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     }
 
     func forceReconnect() {
-        queue.async { [weak self] in self?.forceReconnectNow() }
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.manualStopped = false
+            self.forceReconnectNow()
+        }
+    }
+
+    func stopAutoConnect() {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.manualStopped = true
+            if let p = self.peripheral {
+                self.central.cancelPeripheralConnection(p)
+            }
+            self.peripheral = nil
+            self.rxChar = nil
+            self.connecting = false
+            self.onStateChange(false)
+            self.onDetail("已通过统一蓝牙按钮断开（停止自动重连）")
+        }
+    }
+
+    func resumeAutoConnect() {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.manualStopped = false
+            self.connectKnown()
+        }
     }
 
     private func forceReconnectNow() {
@@ -73,7 +101,7 @@ final class BLECommandClient: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     private func startWatchdog() {
         queue.asyncAfter(deadline: .now() + 4.0) { [weak self] in
             guard let self = self else { return }
-            if self.central.state == .poweredOn {
+            if self.central.state == .poweredOn && !self.manualStopped {
                 if self.peripheral == nil {
                     self.connectKnown()
                 } else if self.peripheral?.state == .disconnected && !self.connecting {
@@ -113,6 +141,7 @@ final class BLECommandClient: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     }
 
     private func connectKnown() {
+        if manualStopped { return }
         guard peripheral == nil else { return }
         guard central.state == .poweredOn else {
             if central.state == .unauthorized {
@@ -276,6 +305,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private let frameLock = NSLock() // 只保护跨线程的抓屏节流/心跳字段
 
     private var ciContext: CIContext?
+    private var currentArmRequestId: Int = 0
+    private var armedStartEpochMs: Double? = nil
+    private var pendingBurstCmd: String? = nil
+    private var burstExecuted = true
     private var bleClient: BLECommandClient?
     private var httpServer: LoopbackHTTPServer?
 
@@ -378,6 +411,29 @@ final class SampleHandler: RPBroadcastSampleHandler {
         ocrQueue.async { [weak self] in
             guard let self = self else { return }
             self.config = newConfig
+            let reqId = newConfig.armRequestId ?? 0
+            if newConfig.armRequestId != nil && reqId != currentArmRequestId {
+                currentArmRequestId = reqId
+                let nowMs = Date().timeIntervalSince1970 * 1000.0
+                switch newConfig.effectiveArmMode {
+                case 1:
+                    armedStartEpochMs = nowMs + newConfig.effectiveArmDelaySec * 1000.0
+                case 2:
+                    let tgt = newConfig.armTargetEpochMs ?? nowMs
+                    armedStartEpochMs = max(nowMs, tgt)
+                default:
+                    armedStartEpochMs = nowMs
+                }
+                let bc = (newConfig.effectiveBurstBeforeLive ? (newConfig.initialBurstCmd ?? "") : "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if bc.isEmpty {
+                    pendingBurstCmd = nil
+                    burstExecuted = true
+                } else {
+                    pendingBurstCmd = bc
+                    burstExecuted = false
+                }
+            }
             self.status.autoClickEffective = newConfig.autoClick
             self.status.keywordsEffective = newConfig.keywordsText
             self.bleClient?.setPeripheralName(newConfig.peripheralName)
@@ -398,6 +454,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
             case "ble_reconnect":
                 self.bleClient?.forceReconnect()
                 self.status.lastAction = "手动测试：已触发蓝牙强制重连"
+            case "ble_stop":
+                self.bleClient?.stopAutoConnect()
+                self.status.lastAction = "已按统一按钮断开蓝牙并停止扩展自动重连"
+            case "ble_start":
+                self.bleClient?.resumeAutoConnect()
+                self.status.lastAction = "已按统一按钮恢复蓝牙自动连接"
+            case "stop_click":
+                self.bleClient?.sendCommand("STOP")
+                self.status.lastAction = "已下发停止指令 STOP 给 ESP32"
             case "ping":
                 self.bleClient?.sendCommand("PING")
                 self.status.lastAction = "手动测试：已请求发送 PING"
@@ -516,11 +581,51 @@ final class SampleHandler: RPBroadcastSampleHandler {
         status.updatedAt = Date().timeIntervalSince1970
 
         let keywords = currentConfig.keywordList
-        if keywords.isEmpty {
-            status.lastAction = "未设置关键词（仅显示识别结果）"
+        let blockList = currentConfig.blockKeywordList
+        var blockHitWord: String? = nil
+        for bw in blockList {
+            let bwNorm = bw.components(separatedBy: .whitespacesAndNewlines).joined()
+            if items.contains(where: { $0.norm.localizedCaseInsensitiveContains(bwNorm) }) {
+                blockHitWord = bw
+                break
+            }
+        }
+
+        // A. 检查定时后开启是否已到点（未到点只识别，不点击也不消耗冷却）
+        let nowMs = nowTs * 1000.0
+        if let armStart = armedStartEpochMs, nowMs < armStart {
+            for kw in keywords {
+                let kwNorm = kw.components(separatedBy: .whitespacesAndNewlines).joined()
+                if let hit = items.first(where: { $0.norm.localizedCaseInsensitiveContains(kwNorm) }) {
+                    status.lastHit = "预览命中「\(hit.raw)」(\(String(format: "%.1f", hit.x))%, \(String(format: "%.1f", hit.y))%)"
+                    break
+                }
+            }
+            status.lastAction = String(format: "实时点击定时开启中：约 %.1f 秒后自动开启（当前只识别不点击）", (armStart - nowMs) / 1000.0)
             return
         }
 
+        if keywords.isEmpty {
+            status.lastAction = blockHitWord != nil ? "屏幕含排除词「\(blockHitWord!)」，保护中（未设关键词）" : "未设置关键词（仅显示识别结果）"
+            return
+        }
+
+        // B. 到达开启时刻且需要先执行一轮首轮任务
+        if !burstExecuted {
+            burstExecuted = true
+            if let bc = pendingBurstCmd, !bc.isEmpty {
+                if bleReadyFlag {
+                    bleClient?.sendCommand(bc)
+                    lastAnyClickTime = nowTs // 给首轮任务留出间隔缓冲再开始实时点击
+                    status.lastAction = "已到开启时刻：已先下发首轮任务（\(bc)），下一轮起开始实时找字"
+                } else {
+                    status.lastAction = "已到开启时刻，但首轮任务因蓝牙未就绪未发出"
+                }
+                return
+            }
+        }
+
+        // C. 冷却判断
         if currentConfig.autoClick {
             let minGap = currentConfig.effectiveGlobalClickGapSec
             if nowTs - lastAnyClickTime < minGap {
@@ -530,6 +635,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
+        // D. 关键词匹配 + 排除词安全拦截
         for kw in keywords {
             let lastHitTime = perKeywordLastHit[kw] ?? 0
             if nowTs - lastHitTime < currentConfig.cooldownSec {
@@ -537,6 +643,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
             let kwNorm = kw.components(separatedBy: .whitespacesAndNewlines).joined()
             if let hit = items.first(where: { $0.norm.localizedCaseInsensitiveContains(kwNorm) }) {
+                // 排除词拦截（默认含“支付”就不点目标字，如“确认”）——不点、不消耗冷却
+                if let bw = blockHitWord {
+                    status.lastHit = "看到目标「\(kw)」，但屏幕含排除词「\(bw)」"
+                    status.lastAction = "安全拦截：屏幕含「\(bw)」，已跳过点击「\(kw)」（未下发指令）"
+                    return
+                }
+
                 perKeywordLastHit[kw] = nowTs
                 status.lastHit = "命中「\(kw)」-> 文字「\(hit.raw)」(\(String(format: "%.1f", hit.x))%, \(String(format: "%.1f", hit.y))%)"
 
@@ -557,7 +670,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 return
             }
         }
-        status.lastAction = "未命中当前关键词（" + keywords.joined(separator: " / ") + "）"
+        if let bw = blockHitWord {
+            status.lastAction = "屏幕含排除词「\(bw)」，安全保护中（当前未命中目标关键词）"
+        } else {
+            status.lastAction = "未命中当前关键词（" + keywords.joined(separator: " / ") + "）"
+        }
     }
 
     private var lastAnalyzedTime: TimeInterval = 0
