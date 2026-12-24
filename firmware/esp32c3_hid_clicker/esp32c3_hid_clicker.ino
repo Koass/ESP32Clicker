@@ -129,6 +129,10 @@ struct ClickJob {
   bool needMove = false;        // 下一次按下前是否需要先执行一次绝对移动
   uint16_t absX = 16384;
   uint16_t absY = 16384;
+  bool dualMode = false;         // 双坐标交替模式
+  bool onSecond = false;         // false 点第 1 坐标，true 点第 2 坐标
+  uint16_t absX2 = 16384;        // 第 2 坐标 X (0~32767)
+  uint16_t absY2 = 16384;        // 第 2 坐标 Y (0~32767)
   uint32_t intervalMs = 100;
   uint32_t holdMs = 28;
   int32_t remaining = -1;       // -1 无限
@@ -244,6 +248,8 @@ void startJob(uint64_t delayUs, uint32_t intervalMs, int32_t times, bool useAbs,
   g_job.active = true;
   g_job.phase = PH_WAIT_START;
   g_job.useAbsPos = useAbs;
+  g_job.dualMode = false;
+  g_job.onSecond = false;
   g_job.moveEach = moveEach;
   g_job.needMove = false;
   g_job.absX = (ax > ABS_MAX) ? ABS_MAX : ax;
@@ -266,6 +272,18 @@ void startJob(uint64_t delayUs, uint32_t intervalMs, int32_t times, bool useAbs,
 
   g_lastIntervalMs = intervalMs;
   g_lastTimes = times;
+}
+
+void startDualJob(uint64_t delayUs, uint32_t intervalMs, int32_t rounds, uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2) {
+  // 双坐标交替：每轮 = A 点一下 + B 点一下，共 2*rounds 次点击；rounds<=0 为无限轮
+  startJob(delayUs, intervalMs, (rounds <= 0) ? 0 : (rounds * 2), true, x1, y1, false);
+  g_job.dualMode = true;
+  g_job.onSecond = false;
+  g_job.absX2 = (x2 > ABS_MAX) ? ABS_MAX : x2;
+  g_job.absY2 = (y2 > ABS_MAX) ? ABS_MAX : y2;
+  // 光标初始预定位到第 1 点（A）
+  g_absCurX = (x1 > ABS_MAX) ? ABS_MAX : x1;
+  g_absCurY = (y1 > ABS_MAX) ? ABS_MAX : y1;
 }
 
 // 简单安全的数值分割解析
@@ -310,6 +328,44 @@ void handleCommand(String cmd) {
     Serial.flush();
     delay(350); // 留出时间把 NUS 通知发给 App
     esp_restart(); // 重启后广播干净状态，NVS 已由协议栈清空
+  } else if (cmd.startsWith("DUAL ")) {
+    // DUAL <x1> <y1> <x2> <y2> <intervalMs> <rounds>  (rounds=1 即顺序点 A 再点 B 一次；rounds=0 无限)
+    long ax1=0, ay1=0, ax2=0, ay2=0, intervalMs=200, rounds=1;
+    if (n >= 7 && sscanf(cmd.c_str(), "DUAL %ld %ld %ld %ld %ld %ld", &ax1, &ay1, &ax2, &ay2, &intervalMs, &rounds) == 6) {
+      if (intervalMs < 80) intervalMs = 80; // 光标跨坐标跳跃至少需要一定就位时间
+      uint16_t x1 = (uint16_t)constrain(ax1, 0L, (long)ABS_MAX);
+      uint16_t y1 = (uint16_t)constrain(ay1, 0L, (long)ABS_MAX);
+      uint16_t x2 = (uint16_t)constrain(ax2, 0L, (long)ABS_MAX);
+      uint16_t y2 = (uint16_t)constrain(ay2, 0L, (long)ABS_MAX);
+      startDualJob(0, (uint32_t)intervalMs, (int32_t)rounds, x1, y1, x2, y2);
+      notifyText("OK DUAL started");
+    } else {
+      notifyText("ERR usage: DUAL x1 y1 x2 y2 intervalMs rounds");
+    }
+  } else if (cmd.startsWith("ATDUAL ")) {
+    // ATDUAL <targetEpochMs> <intervalMs> <rounds> <x1> <y1> <x2> <y2>
+    if (n >= 8) {
+      int64_t targetMs = (int64_t)strtoll(tk[1].c_str(), nullptr, 10);
+      long intervalMs = atol(tk[2].c_str());
+      long rounds = atol(tk[3].c_str());
+      if (!g_clockSynced) { notifyText("ERR clock not synced (send TIME first)"); return; }
+      int64_t nowMs = (int64_t)(epochNowUs() / 1000LL);
+      int64_t diffMs = targetMs - nowMs;
+      if (diffMs < -2000) { notifyText("ERR target time already passed"); return; }
+      if (diffMs < 0) diffMs = 0;
+      if (intervalMs < 80) intervalMs = 80;
+      uint16_t x1 = (uint16_t)constrain(atol(tk[4].c_str()), 0L, (long)ABS_MAX);
+      uint16_t y1 = (uint16_t)constrain(atol(tk[5].c_str()), 0L, (long)ABS_MAX);
+      uint16_t x2 = (uint16_t)constrain(atol(tk[6].c_str()), 0L, (long)ABS_MAX);
+      uint16_t y2 = (uint16_t)constrain(atol(tk[7].c_str()), 0L, (long)ABS_MAX);
+      startDualJob((uint64_t)diffMs * 1000ULL, (uint32_t)intervalMs, (int32_t)rounds, x1, y1, x2, y2);
+      String ack = "OK ATDUAL in ";
+      char dbuf[24]; snprintf(dbuf, sizeof(dbuf), "%lld", (long long)diffMs); ack += dbuf;
+      ack += "ms rounds="; ack += String(rounds);
+      notifyText(ack);
+    } else {
+      notifyText("ERR usage: ATDUAL targetEpochMs intervalMs rounds x1 y1 x2 y2");
+    }
   } else if (cmd == "STOP") {
     stopJob(true);
   } else if (cmd == "TAP") {
@@ -480,23 +536,25 @@ void updateClickJob() {
   if (g_heldChannel != 0 && (millis() - g_heldSinceMs > 5000)) {
     releaseAllButtons();
   }
-
   if (!g_job.active) return;
   uint64_t nowUs = localNowUs();
 
   switch (g_job.phase) {
     case PH_WAIT_START: {
+      uint16_t tx = (g_job.dualMode && g_job.onSecond) ? g_job.absX2 : g_job.absX;
+      uint16_t ty = (g_job.dualMode && g_job.onSecond) ? g_job.absY2 : g_job.absY;
       if (g_job.needMove) {
-        // 需要在精确按压时刻前 50ms 发送绝对移动帧，保证下一次按压准点
-        uint64_t moveAtUs = (g_job.nextPressUs > 50000ULL) ? (g_job.nextPressUs - 50000ULL) : nowUs;
+        // 预留 55ms 移动+就位窗口（A/B 坐标切换必须提前移动光标，到位后再按）
+        uint64_t leadUs = g_job.dualMode ? 55000ULL : 50000ULL;
+        uint64_t moveAtUs = (g_job.nextPressUs > leadUs) ? (g_job.nextPressUs - leadUs) : nowUs;
         if ((int64_t)(nowUs - moveAtUs) < 0) return;
-        sendAbsReport(0x00, g_job.absX, g_job.absY);
+        sendAbsReport(0x00, tx, ty);
         uint64_t remainToPressUs = (g_job.nextPressUs > nowUs) ? (g_job.nextPressUs - nowUs) : 0;
         g_job.phase = PH_ABS_SETTLE;
         g_job.nextActionUs = nowUs + remainToPressUs;
       } else {
         if ((int64_t)(nowUs - g_job.nextPressUs) < 0) return;
-        if (g_job.useAbsPos) sendAbsReport(0x01, g_job.absX, g_job.absY);
+        if (g_job.useAbsPos) sendAbsReport(0x01, tx, ty);
         else sendRelReport(0x01, 0, 0, 0);
         g_job.phase = PH_RELEASE;
         g_job.nextActionUs = nowUs + (uint64_t)g_job.holdMs * 1000ULL;
@@ -505,17 +563,21 @@ void updateClickJob() {
     }
 
     case PH_ABS_SETTLE: {
-      // 到达精确按压时刻，才发送按下帧（iOS 对按键变化帧忽略 X/Y，因此移动早已发出）
+      uint16_t tx = (g_job.dualMode && g_job.onSecond) ? g_job.absX2 : g_job.absX;
+      uint16_t ty = (g_job.dualMode && g_job.onSecond) ? g_job.absY2 : g_job.absY;
       if ((int64_t)(nowUs - g_job.nextActionUs) < 0) return;
-      sendAbsReport(0x01, g_job.absX, g_job.absY);
+      sendAbsReport(0x01, tx, ty);
       g_job.phase = PH_RELEASE;
       g_job.nextActionUs = nowUs + (uint64_t)g_job.holdMs * 1000ULL;
       break;
     }
 
     case PH_RELEASE: {
+      uint16_t rx = (g_job.dualMode && g_job.onSecond) ? g_job.absX2 : g_job.absX;
+      uint16_t ry = (g_job.dualMode && g_job.onSecond) ? g_job.absY2 : g_job.absY;
       if ((int64_t)(nowUs - g_job.nextActionUs) < 0) return;
-      if (g_job.useAbsPos) sendAbsReport(0x00, g_job.absX, g_job.absY);
+      // 在原按下坐标松开按键（先松再切换下一点坐标标志）
+      if (g_job.useAbsPos) sendAbsReport(0x00, rx, ry);
       else sendRelReport(0x00, 0, 0, 0);
 
       if (g_job.remaining > 0) {
@@ -529,13 +591,20 @@ void updateClickJob() {
         }
       }
 
-      // 绝对步长推进下一次按压时间，消除任何循环调度累积误差
       uint64_t intervalUs = (uint64_t)g_job.intervalMs * 1000ULL;
       g_job.nextPressUs += intervalUs;
-      if ((int64_t)(nowUs - g_job.nextPressUs) > 5000LL) {
-        g_job.nextPressUs = nowUs + 2000ULL; // 落后过多时立即对齐当前时间，避免连发
+      if (g_job.dualMode) {
+        // 交替下一点，且每次切换坐标前都必须重新移动光标就位
+        g_job.onSecond = !g_job.onSecond;
+        g_job.needMove = true;
+      } else {
+        g_job.needMove = (g_job.useAbsPos && g_job.moveEach && g_job.intervalMs >= 90);
       }
-      g_job.needMove = (g_job.useAbsPos && g_job.moveEach && g_job.intervalMs >= 90);
+      // 双点模式保证每次移动后至少留出 50ms 稳定时间
+      uint64_t minNextGapUs = (g_job.dualMode && g_job.needMove) ? 55000ULL : 2000ULL;
+      if ((int64_t)(g_job.nextPressUs - nowUs) < (int64_t)minNextGapUs) {
+        g_job.nextPressUs = nowUs + minNextGapUs;
+      }
       g_job.phase = PH_WAIT_START;
       g_job.nextActionUs = g_job.nextPressUs;
       break;
@@ -633,7 +702,7 @@ void setup() {
   delay(200);
   pinMode(BOOT_PIN, INPUT_PULLUP);
 
-  Serial.println("=== ESP32-C3 HID Clicker v2.1 启动 ===");
+  Serial.println("=== ESP32-C3 HID Clicker v2.2 启动 ===");
 
   NimBLEDevice::init(DEVICE_NAME);
   NimBLEDevice::setSecurityAuth(true, false, true);
@@ -665,7 +734,7 @@ void setup() {
   pAdv->start();
 
   Serial.println("广播已开启：设备名 ESP32-Mouse");
-  Serial.println("新功能指令：MOVEAT / TAPAT / AUTOAT / MOVECLICK / TIME / NOW / AT / CLEARBONDS");
+  Serial.println("新功能指令：DUAL / ATDUAL / MOVEAT / TAPAT / AUTOAT / TIME / NOW / AT / CLEARBONDS");
 }
 
 void loop() {
