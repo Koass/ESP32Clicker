@@ -258,13 +258,8 @@ struct HomeMergedView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("现在：" + Self.fmt(ctx.date))
                         .font(.system(size: 17, weight: .semibold, design: .monospaced))
-                    if let target = computeActualFireMs() {
-                        let remainSec = max(0, Double(target)/1000.0 - ctx.date.timeIntervalSince1970)
-                        let mins = Int(remainSec) / 60
-                        let secs = remainSec - Double(mins * 60)
-                        Text(String(format: "距目标还剩 %d分 %.2f秒", mins, secs))
-                            .font(.system(size: 12, design: .monospaced)).foregroundColor(.blue)
-                    }
+                    Text(countdownLabel(at: ctx.date))
+                        .font(.system(size: 12, design: .monospaced)).foregroundColor(.blue)
                 }
             }
             HStack(spacing: 5) {
@@ -389,33 +384,77 @@ struct HomeMergedView: View {
 
     @ViewBuilder
     private var sectionTextAndStatus: some View {
-        Section(header: Text("4. 文字保存（独立）与实时状态")) {
-            HStack(spacing: 8) {
-                Button("保存文字") { collectLiveInputs(); hub.saveRecognizedText() }.font(.caption).buttonStyle(.bordered)
-                Button("复制识别文字") { hub.copyToClipboard(hub.statusObj.lastRecognized.joined(separator: "\n")) }.font(.caption2).buttonStyle(.bordered).disabled(hub.statusObj.lastRecognized.isEmpty)
-                Spacer()
-            }
+        Section(header: Text("4. 文字保存与状态")) {
+            textSaveButtonsRow
             Text(hub.textSavedNote).font(.caption2).foregroundColor(.secondary)
+            savedTextsDisclosure
+            statusSummaryView
+        }
+    }
 
-            DisclosureGroup("已保存文字记录 (\(hub.savedItems.count) 条)", isExpanded: $showSavedTexts) {
-                ForEach(hub.savedItems) { item in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(item.text).font(.caption).lineLimit(2)
-                        HStack(spacing: 12) {
-                            Button("复制") { hub.copyToClipboard(item.text) }.font(.caption2)
-                            Button("删除") { hub.deleteItem(item) }.font(.caption2).foregroundColor(.red)
-                        }
-                    }
+    @ViewBuilder
+    private var textSaveButtonsRow: some View {
+        HStack(spacing: 8) {
+            Button("保存文字") {
+                self.collectLiveInputs()
+                hub.saveRecognizedText()
+            }.font(.caption).buttonStyle(.bordered)
+            Button("复制识别文字") {
+                hub.copyToClipboard(hub.statusObj.lastRecognized.joined(separator: "\n"))
+            }.font(.caption2).buttonStyle(.bordered).disabled(hub.statusObj.lastRecognized.isEmpty)
+        }
+    }
+
+    @ViewBuilder
+    private var savedTextsDisclosure: some View {
+        DisclosureGroup(savedCountTitle, isExpanded: $showSavedTexts) {
+            savedTextRows
+        }
+    }
+
+    @ViewBuilder
+    private var savedTextRows: some View {
+        ForEach(hub.savedItems) { item in
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.text).font(.caption).lineLimit(2)
+                HStack(spacing: 12) {
+                    Button("复制") { hub.copyToClipboard(item.text) }.font(.caption2)
+                    Button("删除") { hub.deleteItem(item) }.font(.caption2).foregroundColor(.red)
                 }
             }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(hub.statusObj.lastHit).font(.caption)
-                Text(hub.statusObj.lastAction).font(.caption).foregroundColor(hub.statusObj.lastAction.contains("安全拦截") ? .orange : .blue)
-                Text("心跳：" + (hub.statusObj.lastFrameAgeSec.map { String(format: "%.1fs", $0) } ?? "未开抓屏") + " ｜ 桥：" + (hub.statusObj.bleReady ? "通" : "断") + " ｜ 蓝牙：" + ble.lastSentCommand)
-                    .font(.caption2).foregroundColor(.secondary)
-            }
         }
+    }
+
+    @ViewBuilder
+    private var statusSummaryView: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(hub.statusObj.lastHit).font(.caption)
+            Text(hub.statusObj.lastAction).font(.caption).foregroundColor(hub.statusObj.lastAction.contains("安全拦截") ? Color.orange : Color.blue)
+            Text(hbBridgeText).font(.caption2).foregroundColor(.secondary)
+        }
+    }
+
+    private var hbBridgeText: String {
+        let ageStr: String
+        if let a = hub.statusObj.lastFrameAgeSec {
+            ageStr = String(format: "%.1fs", a)
+        } else {
+            ageStr = "未开"
+        }
+        let bridgeStr = hub.statusObj.bleReady ? "通" : "断"
+        return "心跳:" + ageStr + " 桥:" + bridgeStr + " 最近蓝牙:" + ble.lastSentCommand
+    }
+
+    private var savedCountTitle: String {
+        return "已保存文字记录 (" + String(hub.savedItems.count) + " 条)"
+    }
+
+    private func countdownLabel(at date: Date) -> String {
+        guard let target = computeActualFireMs() else { return "未设有效目标时间" }
+        let remain = max(0, Double(target) / 1000.0 - date.timeIntervalSince1970)
+        let mins = Int(remain) / 60
+        let secs = remain - Double(mins * 60)
+        return String(format: "距目标还剩 %d分 %.2f秒", mins, secs)
     }
 
     private static func fmt(_ d: Date) -> String {
