@@ -203,6 +203,48 @@ final class BLEController: NSObject, ObservableObject {
         send("DELAY \(max(0, delayMs)) \(max(30, intervalMs)) \(max(0, times))")
     }
 
+    /// 立即执行双坐标交替点击：intervalMs 为相邻两次点击间隔(ms)，rounds 为轮数（1轮=A一次+B一次，0为无限轮）
+    func startDualClick(x1Percent: Double, y1Percent: Double, x2Percent: Double, y2Percent: Double, intervalMs: Int, rounds: Int) {
+        let x1 = Self.percentToRaw(x1Percent)
+        let y1 = Self.percentToRaw(y1Percent)
+        let x2 = Self.percentToRaw(x2Percent)
+        let y2 = Self.percentToRaw(y2Percent)
+        isAutoClicking = true
+        send("DUAL \(x1) \(y1) \(x2) \(y2) \(max(80, intervalMs)) \(max(0, rounds))")
+    }
+
+    /// 到指定标准时刻准点启动双坐标交替点击（由 ESP32 本地计时执行，App 切后台不影响）
+    func startTimeSyncedDualClick(targetEpochMs: Int64, intervalMs: Int, rounds: Int,
+                                  x1Percent: Double, y1Percent: Double,
+                                  x2Percent: Double, y2Percent: Double,
+                                  resyncBefore: Bool) {
+        let interval = max(80, intervalMs)
+        let rCount = max(0, rounds)
+        let x1 = Self.percentToRaw(x1Percent)
+        let y1 = Self.percentToRaw(y1Percent)
+        let x2 = Self.percentToRaw(x2Percent)
+        let y2 = Self.percentToRaw(y2Percent)
+
+        let dispatchATDUAL: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            self.pendingAtTargetEpochMs = targetEpochMs
+            self.send("ATDUAL \(targetEpochMs) \(interval) \(rCount) \(x1) \(y1) \(x2) \(y2)")
+        }
+
+        if resyncBefore || !clockSynced {
+            self.appendLog("双点定时：正在对时，对时成功后下发准点双坐标指令...")
+            syncClockWithDevice { ok in
+                if ok {
+                    dispatchATDUAL()
+                } else {
+                    self.appendLog("对时失败，已取消双点定时下发")
+                }
+            }
+        } else {
+            dispatchATDUAL()
+        }
+    }
+
     func stopAutoClick() {
         isAutoClicking = false
         isScheduledWaiting = false
@@ -556,11 +598,11 @@ extension BLEController: CBPeripheralDelegate {
             }
             if clean.hasPrefix("OK TIME") || clean.hasPrefix("OK NOW") {
                 handleClockReply(clean)
-            } else if clean.hasPrefix("OK AT in ") {
+            } else if clean.hasPrefix("OK AT in ") || clean.hasPrefix("OK ATDUAL in ") {
                 isScheduledWaiting = true
                 isAutoClicking = false
                 scheduledTargetEpochMs = pendingAtTargetEpochMs
-            } else if clean.hasPrefix("OK AUTO") || clean.hasPrefix("OK DELAY") || clean.hasPrefix("OK AUTOAT") || clean.hasPrefix("OK TAPAT") {
+            } else if clean.hasPrefix("OK AUTO") || clean.hasPrefix("OK DELAY") || clean.hasPrefix("OK AUTOAT") || clean.hasPrefix("OK DUAL") || clean.hasPrefix("OK TAPAT") {
                 if clean.hasPrefix("OK TAPAT") {
                     // TAPAT 多次模式时状态栏保持空闲提示即可，完成后 ESP32 会发 STATE IDLE
                 } else {

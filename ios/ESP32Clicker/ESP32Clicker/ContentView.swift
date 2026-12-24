@@ -18,6 +18,17 @@ struct ContentView: View {
     @State private var repeatTimes: Int = 100
     @State private var delaySeconds: Double = 5
 
+    // 双坐标点击
+    @State private var dualX1: String = "50"
+    @State private var dualY1: String = "35"
+    @State private var dualX2: String = "50"
+    @State private var dualY2: String = "65"
+    @State private var dualIntervalMs: Double = 200
+    @State private var dualRounds: Int = 5
+    @State private var dualInfinite: Bool = false
+    @State private var dualDelaySec: Int = 5
+    @State private var showDualTimeAlert = false
+
     // 自定义点击位置
     @State private var posX: String = "50"
     @State private var posY: String = "50"
@@ -70,6 +81,7 @@ struct ContentView: View {
             Form {
                 connectionSection
                 positionClickSection
+                dualClickSection
                 ocrInputSection
                 ocrResultSection
                 timeSyncSection
@@ -79,6 +91,11 @@ struct ContentView: View {
             }
             .navigationTitle("蓝牙鼠标遥控器")
             .onAppear { loadPresets() }
+            .alert("目标时间无效", isPresented: $showDualTimeAlert) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text("请先在下方「同步时间点击」区域填写正确的目标时分秒（或开启“若已过自动顺延到明天”）。")
+            }
         }
         .navigationViewStyle(StackNavigationViewStyle())
     }
@@ -563,6 +580,164 @@ struct ContentView: View {
 
     private func formatTimeWithMs(_ date: Date) -> String {
         return ContentView.msClockFormatter.string(from: date)
+    }
+
+    // MARK: - 双坐标点击
+
+    private func dualPoints() -> (Double, Double, Double, Double) {
+        let x1 = min(100.0, max(0.0, Double(dualX1) ?? 50.0))
+        let y1 = min(100.0, max(0.0, Double(dualY1) ?? 35.0))
+        let x2 = min(100.0, max(0.0, Double(dualX2) ?? 50.0))
+        let y2 = min(100.0, max(0.0, Double(dualY2) ?? 65.0))
+        return (x1, y1, x2, y2)
+    }
+
+    private func fillDualAFromOCR() {
+        guard let item = ocrVM.selectedItem else { return }
+        let p = ocrVM.finalPercents(for: item)
+        dualX1 = String(format: "%.2f", p.0)
+        dualY1 = String(format: "%.2f", p.1)
+    }
+
+    private func fillDualBFromOCR() {
+        guard let item = ocrVM.selectedItem else { return }
+        let p = ocrVM.finalPercents(for: item)
+        dualX2 = String(format: "%.2f", p.0)
+        dualY2 = String(format: "%.2f", p.1)
+    }
+
+    @ViewBuilder
+    private var dualClickSection: some View {
+        Section(header: Text("双坐标点击（A、B 两个位置交替点击）")) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("A 点：X").font(.subheadline)
+                    TextField("0~100", text: $dualX1)
+                        .keyboardType(.decimalPad).textFieldStyle(.roundedBorder).frame(width: 60)
+                    Text("% Y").font(.subheadline)
+                    TextField("0~100", text: $dualY1)
+                        .keyboardType(.decimalPad).textFieldStyle(.roundedBorder).frame(width: 60)
+                    Text("%")
+                }
+                HStack(spacing: 8) {
+                    Button("用上方坐标填 A") {
+                        dualX1 = posX; dualY1 = posY
+                    }.font(.caption2).buttonStyle(.bordered)
+                    Button("用 OCR 选中文字填 A") {
+                        fillDualAFromOCR()
+                    }.font(.caption2).buttonStyle(.bordered)
+                    .disabled(ocrVM.selectedItem == nil)
+                }
+
+                HStack(spacing: 6) {
+                    Text("B 点：X").font(.subheadline)
+                    TextField("0~100", text: $dualX2)
+                        .keyboardType(.decimalPad).textFieldStyle(.roundedBorder).frame(width: 60)
+                    Text("% Y").font(.subheadline)
+                    TextField("0~100", text: $dualY2)
+                        .keyboardType(.decimalPad).textFieldStyle(.roundedBorder).frame(width: 60)
+                    Text("%")
+                }
+                HStack(spacing: 8) {
+                    Button("用上方坐标填 B") {
+                        dualX2 = posX; dualY2 = posY
+                    }.font(.caption2).buttonStyle(.bordered)
+                    Button("用 OCR 选中文字填 B") {
+                        fillDualBFromOCR()
+                    }.font(.caption2).buttonStyle(.bordered)
+                    .disabled(ocrVM.selectedItem == nil)
+                }
+
+                HStack {
+                    Button("A ↔ B 交换") {
+                        let tx = dualX1, ty = dualY1
+                        dualX1 = dualX2; dualY1 = dualY2
+                        dualX2 = tx; dualY2 = ty
+                    }.font(.caption).buttonStyle(.bordered)
+
+                    Button("试试点 A") {
+                        let p = dualPoints(); ble.tapAt(xPercent: p.0, yPercent: p.1)
+                    }.font(.caption).buttonStyle(.bordered)
+                    .disabled(!ble.isChannelReady)
+
+                    Button("试试点 B") {
+                        let p = dualPoints(); ble.tapAt(xPercent: p.2, yPercent: p.3)
+                    }.font(.caption).buttonStyle(.bordered)
+                    .disabled(!ble.isChannelReady)
+                }
+            }
+            Text("小技巧：先用上方 OCR 识别找到“购买”按钮选中点「填 A」，再找“确认/提交”按钮选中点「填 B」，即可自动顺序完成两步操作。")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+        }
+
+        Section(header: Text("双坐标执行模式")) {
+            VStack(alignment: .leading) {
+                Text("每次点击间隔：\(Int(dualIntervalMs)) ms（A↔B 切换需要光标移动时间，最小 80ms）")
+                    .font(.subheadline)
+                Slider(value: $dualIntervalMs, in: 80...2000, step: 10)
+            }
+
+            Toggle("无限轮循环直到手动停止", isOn: $dualInfinite)
+            if !dualInfinite {
+                Stepper("循环轮数：\(dualRounds) 轮（1轮=点A+点B）", value: $dualRounds, in: 1...5000, step: 1)
+            }
+
+            HStack(spacing: 8) {
+                Button("按顺序点一轮（先 A 后 B）") {
+                    let p = dualPoints()
+                    ble.startDualClick(x1Percent: p.0, y1Percent: p.1, x2Percent: p.2, y2Percent: p.3,
+                                       intervalMs: Int(dualIntervalMs), rounds: 1)
+                }
+                .buttonStyle(.bordered)
+                .font(.footnote)
+
+                Button("开始双坐标连点") {
+                    let p = dualPoints()
+                    ble.startDualClick(x1Percent: p.0, y1Percent: p.1, x2Percent: p.2, y2Percent: p.3,
+                                       intervalMs: Int(dualIntervalMs), rounds: dualInfinite ? 0 : dualRounds)
+                }
+                .buttonStyle(.borderedProminent)
+                .font(.footnote)
+            }
+            .disabled(!ble.isChannelReady)
+
+            Divider()
+
+            Stepper("延时 \(dualDelaySec) 秒后启动双坐标", value: $dualDelaySec, in: 1...120, step: 1)
+            Button("设定延时启动（点完去切目标 App）") {
+                let p = dualPoints()
+                let targetMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded()) + Int64(dualDelaySec * 1000)
+                ble.startTimeSyncedDualClick(targetEpochMs: targetMs,
+                                             intervalMs: Int(dualIntervalMs), rounds: dualInfinite ? 0 : dualRounds,
+                                             x1Percent: p.0, y1Percent: p.1, x2Percent: p.2, y2Percent: p.3,
+                                             resyncBefore: false)
+            }
+            .buttonStyle(.bordered)
+            .disabled(!ble.isChannelReady)
+
+            Button("按下方「同步时间」目标时刻准点启动双坐标") {
+                if let targetMs = computeTargetEpochMs() {
+                    let p = dualPoints()
+                    ble.startTimeSyncedDualClick(targetEpochMs: targetMs,
+                                                 intervalMs: Int(dualIntervalMs), rounds: dualInfinite ? 0 : dualRounds,
+                                                 x1Percent: p.0, y1Percent: p.1, x2Percent: p.2, y2Percent: p.3,
+                                                 resyncBefore: resyncBeforeStart)
+                } else {
+                    showDualTimeAlert = true
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .font(.footnote)
+            .disabled(!ble.isChannelReady)
+
+            HStack {
+                Spacer()
+                Button("停止双坐标 / 停止所有连点") { ble.stopAutoClick() }
+                    .foregroundColor(.red)
+                Spacer()
+            }
+        }
     }
 
     // MARK: - OCR 文字识别点击
