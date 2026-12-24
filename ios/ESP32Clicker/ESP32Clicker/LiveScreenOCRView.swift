@@ -109,6 +109,81 @@ final class LiveOCRSyncHub: ObservableObject {
         }
     }
 
+    func attachBLE(_ ble: BLEController) {
+        bleRef = ble
+        if cmdServer == nil {
+            let srv = LoopbackCommandServer { [weak self] cmd in
+                DispatchQueue.main.async {
+                    self?.bleRef?.send(cmd)
+                }
+            }
+            srv.start()
+            cmdServer = srv
+        }
+        if !observerAdded {
+            observerAdded = true
+            NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+                guard let info = note.userInfo,
+                      let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let type = AVAudioSession.InterruptionType(rawValue: typeVal),
+                      type == .ended else { return }
+                if self?.keepAliveEnabled == true { self?.startKeepAlive() }
+            }
+        }
+        if keepAliveEnabled { startKeepAlive() }
+    }
+
+    func setKeepAlive(_ enabled: Bool) {
+        keepAliveEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "liveOCRKeepAliveEnabled")
+        if enabled { startKeepAlive() } else { stopKeepAlive() }
+    }
+
+    private func silentWavURL() -> URL? {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("live_keepalive_silence.wav")
+        if FileManager.default.fileExists(atPath: url.path) { return url }
+        let sampleRate: UInt32 = 8000
+        let dataSize = UInt32(sampleRate * 2)
+        var data = Data()
+        func u32(_ v: UInt32) { var x = v.littleEndian; data.append(Data(bytes: &x, count: 4)) }
+        func u16(_ v: UInt16) { var x = v.littleEndian; data.append(Data(bytes: &x, count: 2)) }
+        data.append(Data("RIFF".utf8)); u32(36 + dataSize)
+        data.append(Data("WAVE".utf8))
+        data.append(Data("fmt ".utf8)); u32(16); u16(1); u16(1)
+        u32(sampleRate); u32(sampleRate * 2); u16(2); u16(16)
+        data.append(Data("data".utf8)); u32(dataSize)
+        var tinyPCM = [UInt8](repeating: 0, count: Int(dataSize))
+        for i in stride(from: 0, to: tinyPCM.count, by: 2) { tinyPCM[i] = 2 }
+        data.append(contentsOf: tinyPCM)
+        do {
+            try data.write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    private func startKeepAlive() {
+        guard let url = silentWavURL() else { return }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, options: [.mixWithOthers])
+        try? session.setActive(true)
+        if audioPlayer == nil {
+            audioPlayer = try? AVAudioPlayer(contentsOf: url)
+            audioPlayer?.numberOfLoops = -1
+            audioPlayer?.volume = 0.05
+        }
+        if audioPlayer?.isPlaying != true {
+            audioPlayer?.play()
+        }
+    }
+
+    private func stopKeepAlive() {
+        audioPlayer?.stop()
+        audioPlayer = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
     private func persistConfig() {
         if let data = try? JSONEncoder().encode(config) {
             UserDefaults.standard.set(data, forKey: cfgKey)
