@@ -75,6 +75,8 @@ final class LiveOCRSyncHub: ObservableObject {
         } else {
             self.rules = [OCRRuleItem(keyword: "立即预订", x: 50, y: 50), OCRRuleItem(keyword: "确定", x: 90, y: 96)]
         }
+        self.config.cooldownSec = 0 // 本次更新默认关闭同词冷却（同词不冷却直接点）
+        persistConfig()
         loadItems()
         timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             self?.tick()

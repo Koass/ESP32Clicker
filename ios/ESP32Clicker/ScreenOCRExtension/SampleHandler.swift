@@ -315,7 +315,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         // C. 两次自动点击最小间隔
         if currentConfig.autoClick {
             let minGap = currentConfig.effectiveGlobalClickGapSec
-            if nowTs - lastAnyClickTime < minGap {
+            if minGap > 0 && nowTs - lastAnyClickTime < minGap {
                 let remain = max(0.1, minGap - (nowTs - lastAnyClickTime))
                 status.lastAction = String(format: "距下次自动点击还需 %.1f 秒（点击间隔生效中）", remain)
                 return
@@ -326,7 +326,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         for rule in rules {
             let kwKey = rule.keyword
             let lastHitTime = perKeywordLastHit[kwKey] ?? 0
-            if nowTs - lastHitTime < currentConfig.cooldownSec { continue }
+            if currentConfig.cooldownSec > 0 && (nowTs - lastHitTime) < currentConfig.cooldownSec { continue }
             let kwNorm = rule.keyword.components(separatedBy: .whitespacesAndNewlines).joined()
             if let hit = items.first(where: { $0.norm.localizedCaseInsensitiveContains(kwNorm) }) {
                 if let bw = blockHitWord {

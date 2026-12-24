@@ -43,11 +43,16 @@ struct HomeMergedView: View {
 
     // runMode: 0 = 单A, 1 = 单A后实时找字
     @State private var runMode: Int = 1
-    @State private var intervalMs: Double = 120
-    @State private var singleTimes: Int = 20
+    @State private var intervalMsText: String = "120"
+    @State private var singleTimesText: String = "20"
     @State private var singleInfinite: Bool = false
-    @State private var preATimes: Int = 5
-    @State private var armDelaySec: Double = 5
+    @State private var preAText: String = "5"
+    @State private var armDelayText: String = "5"
+    @State private var gapSecText: String = "0.5"
+    @State private var scanSecText: String = "1.0"
+    @State private var cooldownSecText: String = "0"
+    @State private var holdMsText: String = "120"
+    @State private var tapTimesText: String = "1"
     @State private var showAdv = false
     @State private var showAlert = false
 
@@ -84,6 +89,22 @@ struct HomeMergedView: View {
         targetMs = String((Int(round(Double(c.nanosecond ?? 0) / 1_000_000.0))) % 1000)
     }
 
+    private var ivMs: Int { intFrom(intervalMsText, fallback: 120, minV: 30, maxV: 3000) }
+    private var singleTimesInt: Int { intFrom(singleTimesText, fallback: 20, minV: 1, maxV: 100000) }
+    private var preACount: Int { intFrom(preAText, fallback: 5, minV: 1, maxV: 1000) }
+    private var armDelayDouble: Double { doubleFrom(armDelayText, fallback: 5, minV: 0, maxV: 300) }
+
+    private func intFrom(_ text: String, fallback: Int, minV: Int, maxV: Int) -> Int {
+        if let i = Int(text) { return min(maxV, max(minV, i)) }
+        if let d = Double(text) { return min(maxV, max(minV, Int(d))) }
+        return fallback
+    }
+
+    private func doubleFrom(_ text: String, fallback: Double, minV: Double, maxV: Double) -> Double {
+        guard let d = Double(text), d.isFinite else { return fallback }
+        return min(maxV, max(minV, d))
+    }
+
     private func percentBinding(_ b: Binding<Double>) -> Binding<String> {
         Binding(
             get: { String(format: "%.4g", b.wrappedValue) },
@@ -95,11 +116,11 @@ struct HomeMergedView: View {
         let a = coordState.aPair
         let xRaw = BLEController.percentToRaw(a.0)
         let yRaw = BLEController.percentToRaw(a.1)
-        return "AUTOAT \(xRaw) \(yRaw) \(max(30, Int(intervalMs))) \(max(1, preATimes))"
+        return "AUTOAT \(xRaw) \(yRaw) \(ivMs) \(preACount)"
     }
 
     private func preADurationMs() -> Double {
-        Double(max(1, preATimes) * max(30, Int(intervalMs)))
+        Double(preACount * ivMs)
     }
 
     // 纯单 A 模式：立即或定时连点
@@ -110,12 +131,12 @@ struct HomeMergedView: View {
             return
         }
         let a = coordState.aPair
-        let tCount = singleInfinite ? 0 : singleTimes
+        let tCount = singleInfinite ? 0 : singleTimesInt
         if immediate {
-            ble.startPositionAutoClick(xPercent: a.0, yPercent: a.1, intervalMs: Int(intervalMs), times: tCount)
+            ble.startPositionAutoClick(xPercent: a.0, yPercent: a.1, intervalMs: ivMs, times: tCount)
         } else {
             guard let target = computeActualFireMs() else { showAlert = true; return }
-            ble.startTimeSyncedClick(targetEpochMs: target, intervalMs: Int(intervalMs), times: tCount, usePosition: true, xPercent: a.0, yPercent: a.1, resyncBefore: true)
+            ble.startTimeSyncedClick(targetEpochMs: target, intervalMs: ivMs, times: tCount, usePosition: true, xPercent: a.0, yPercent: a.1, resyncBefore: true)
         }
     }
 
@@ -133,7 +154,7 @@ struct HomeMergedView: View {
             let targetActual = computeActualFireMs() ?? (nowMs + 3000)
             hub.armLiveNow(
                 mode: modeVal,
-                delaySec: armDelaySec,
+                delaySec: armDelayDouble,
                 targetActualMs: modeVal == 2 ? targetActual : nowMs,
                 burstCmd: buildPreACmd(),
                 burstEnabled: true,
@@ -169,7 +190,20 @@ struct HomeMergedView: View {
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())
-        .onAppear { hub.attachBLE(ble) }
+        .onAppear {
+            hub.attachBLE(ble)
+            gapSecText = String(format: "%.4g", hub.config.globalClickGapSec ?? 0.5)
+            scanSecText = String(format: "%.4g", hub.config.intervalSec)
+            cooldownSecText = "0"
+            holdMsText = String(hub.config.clickIntervalMs)
+            tapTimesText = String(hub.config.clickTimes)
+            armDelayText = String(format: "%.4g", hub.config.armDelaySec ?? 5.0)
+        }
+        .onChange(of: gapSecText) { v in hub.config.globalClickGapSec = max(0, min(60, self.doubleFrom(v, fallback: 0.5, minV: 0, maxV: 60))) }
+        .onChange(of: scanSecText) { v in hub.config.intervalSec = max(0.2, min(10, self.doubleFrom(v, fallback: 1.0, minV: 0.2, maxV: 10))) }
+        .onChange(of: cooldownSecText) { v in hub.config.cooldownSec = max(0, min(60, self.doubleFrom(v, fallback: 0, minV: 0, maxV: 60))) }
+        .onChange(of: holdMsText) { v in hub.config.clickIntervalMs = self.intFrom(v, fallback: 120, minV: 50, maxV: 2000) }
+        .onChange(of: tapTimesText) { v in hub.config.clickTimes = self.intFrom(v, fallback: 1, minV: 1, maxV: 20) }
     }
 
     @ViewBuilder
@@ -256,15 +290,20 @@ struct HomeMergedView: View {
                     .font(.caption2).buttonStyle(.bordered).disabled(!ble.isChannelReady)
             }
 
-            HStack {
-                Text("单 A 间隔 \(Int(intervalMs))ms").font(.caption)
-                Slider(value: $intervalMs, in: 50...1000, step: 10)
+            HStack(spacing: 8) {
+                Text("单 A 间隔(ms)").font(.caption)
+                TextField("120", text: $intervalMsText).keyboardType(.numbersAndPunctuation).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 64).font(.caption)
+                Spacer()
             }
 
             if runMode == 0 {
-                Toggle("无限连点直到停止", isOn: $singleInfinite).font(.subheadline)
-                if !singleInfinite {
-                    Stepper("单 A 点击次数 \(singleTimes) 次", value: $singleTimes, in: 1...10000, step: 5).font(.subheadline)
+                HStack(spacing: 8) {
+                    Toggle("无限", isOn: $singleInfinite).font(.caption)
+                    if !singleInfinite {
+                        Text("次数").font(.caption)
+                        TextField("20", text: $singleTimesText).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 58).font(.caption)
+                    }
+                    Spacer()
                 }
                 HStack(spacing: 10) {
                     Button("立即单A连点") { doSingleA(immediate: true) }.font(.caption).buttonStyle(.bordered)
@@ -279,7 +318,12 @@ struct HomeMergedView: View {
 
     @ViewBuilder
     private var preAFields: some View {
-        Stepper("前置先点单 A \(preATimes) 次（点完切实时找字）", value: $preATimes, in: 1...500, step: 1).font(.caption)
+        HStack(spacing: 8) {
+            Text("前置单 A 次数").font(.caption)
+            TextField("5", text: $preAText).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 58).font(.caption)
+            Text("次（点完切实时找字）").font(.caption2).foregroundColor(.secondary)
+            Spacer()
+        }
         Divider()
         HStack {
             Text("实时规则（文字 → X, Y）").font(.caption)
@@ -322,31 +366,41 @@ struct HomeMergedView: View {
         }.pickerStyle(.segmented)
 
         if (hub.config.armMode ?? 0) == 1 {
-            HStack {
-                Text("延时 \(Int(armDelaySec)) 秒开始单A").font(.caption)
-                Slider(value: $armDelaySec, in: 1...60, step: 1)
+            HStack(spacing: 8) {
+                Text("延时秒数开始单A").font(.caption)
+                TextField("5", text: $armDelayText).keyboardType(.numbersAndPunctuation).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 58).font(.caption)
+                Text("秒").font(.caption2).foregroundColor(.secondary)
+                Spacer()
             }
         }
 
-        DisclosureGroup("高级间隔与文字保存", isExpanded: $showAdv) {
+        DisclosureGroup("高级参数（数字输入）", isExpanded: $showAdv) {
             VStack(spacing: 6) {
-                HStack {
-                    Text("两次点击间隔 \(String(format: "%.1f", hub.config.globalClickGapSec ?? 3.0))s").font(.caption)
-                    Slider(value: Binding(get: { hub.config.globalClickGapSec ?? 3.0 }, set: { hub.config.globalClickGapSec = $0 }), in: 0.5...20, step: 0.5)
+                HStack(spacing: 6) {
+                    Text("两次点击间隔(秒，0不限)").font(.caption2).frame(width: 132, alignment: .leading)
+                    TextField("0.5", text: $gapSecText).keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 54)
+                    Spacer()
                 }
-                HStack {
-                    Text("抓屏间隔 \(String(format: "%.1f", hub.config.intervalSec))s").font(.caption)
-                    Slider(value: Binding(get: { hub.config.intervalSec }, set: { hub.config.intervalSec = $0 }), in: 0.5...3.0, step: 0.1)
+                HStack(spacing: 6) {
+                    Text("抓屏识别间隔(秒)").font(.caption2).frame(width: 132, alignment: .leading)
+                    TextField("1.0", text: $scanSecText).keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 54)
+                    Spacer()
                 }
-                HStack {
-                    Text("同词冷却 \(Int(hub.config.cooldownSec))s").font(.caption)
-                    Slider(value: Binding(get: { hub.config.cooldownSec }, set: { hub.config.cooldownSec = $0 }), in: 1...15, step: 1)
+                HStack(spacing: 6) {
+                    Text("同词冷却(秒，0不冷却)").font(.caption2).frame(width: 132, alignment: .leading)
+                    TextField("0", text: $cooldownSecText).keyboardType(.decimalPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 54)
+                    Spacer()
                 }
-                HStack {
-                    Text("单下间隔 \(hub.config.clickIntervalMs)ms").font(.caption)
-                    Slider(value: Binding(get: { Double(hub.config.clickIntervalMs) }, set: { hub.config.clickIntervalMs = Int($0) }), in: 50...1000, step: 50)
+                HStack(spacing: 6) {
+                    Text("每次命中单下间隔(ms)").font(.caption2).frame(width: 132, alignment: .leading)
+                    TextField("120", text: $holdMsText).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 54)
+                    Spacer()
                 }
-                Stepper("实时每次命中点 \(hub.config.clickTimes) 下", value: Binding(get: { hub.config.clickTimes }, set: { hub.config.clickTimes = $0 }), in: 1...10).font(.caption)
+                HStack(spacing: 6) {
+                    Text("每次命中连点几下").font(.caption2).frame(width: 132, alignment: .leading)
+                    TextField("1", text: $tapTimesText).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 54)
+                    Spacer()
+                }
             }
             HStack {
                 Button("保存规则文字") { hub.saveCurrentText() }.font(.caption)

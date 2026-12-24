@@ -33,7 +33,7 @@ struct LiveOCRConfig: Codable {
     var keywordsText: String = "领取\n立即购买\n确定"
     var autoClick: Bool = false
     var intervalSec: Double = 1.0
-    var cooldownSec: Double = 4.0
+    var cooldownSec: Double = 0.0
     var clickTimes: Int = 1
     var clickIntervalMs: Int = 120
     var peripheralName: String = "ESP32-Mouse"
@@ -96,7 +96,7 @@ struct LiveOCRConfig: Codable {
     }
 
     var effectiveGlobalClickGapSec: Double {
-        max(0.5, min(60.0, globalClickGapSec ?? 3.0))
+        max(0.0, min(60.0, globalClickGapSec ?? 0.5)) // 0 表示不限制两次点击间隔
     }
 
     var keywordList: [String] {
