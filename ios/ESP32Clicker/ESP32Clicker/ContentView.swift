@@ -604,6 +604,8 @@ struct ContentView: View {
             .sheet(isPresented: $showImagePicker) {
                 ImagePickerSheet(onPick: { img in
                     ocrVM.recognize(image: img)
+                }, onDismiss: {
+                    showImagePicker = false
                 })
             }
 

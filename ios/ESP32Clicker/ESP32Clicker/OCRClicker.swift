@@ -124,7 +124,7 @@ final class OCRViewModel: ObservableObject {
 
 struct ImagePickerSheet: UIViewControllerRepresentable {
     let onPick: (UIImage) -> Void
-    @Environment(\.presentationMode) private var presentationMode
+    let onDismiss: () -> Void
 
     func makeUIViewController(context: Context) -> UIImagePickerController {
         let picker = UIImagePickerController()
@@ -137,27 +137,27 @@ struct ImagePickerSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onPick: onPick, presentationMode: presentationMode)
+        Coordinator(onPick: onPick, onDismiss: onDismiss)
     }
 
     final class Coordinator: NSObject, UINavigationControllerDelegate, UIImagePickerControllerDelegate {
         let onPick: (UIImage) -> Void
-        var presentationMode: Binding<PresentationMode>
+        let onDismiss: () -> Void
 
-        init(onPick: @escaping (UIImage) -> Void, presentationMode: Binding<PresentationMode>) {
+        init(onPick: @escaping (UIImage) -> Void, onDismiss: @escaping () -> Void) {
             self.onPick = onPick
-            self.presentationMode = presentationMode
+            self.onDismiss = onDismiss
         }
 
         func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
             if let img = info[.originalImage] as? UIImage {
                 onPick(img)
             }
-            presentationMode.wrappedValue.isPresented = false
+            onDismiss()
         }
 
         func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-            presentationMode.wrappedValue.isPresented = false
+            onDismiss()
         }
     }
 }
