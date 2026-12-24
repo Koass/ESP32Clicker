@@ -3,8 +3,14 @@ name: Build iOS IPA (ESP32Clicker)
   workflow_dispatch: {}
 jobs:
   build-ipa:
-    runs-on: macos-15-intel
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+        - macos-15-intel
+        - macos-15
     steps:
     - name: Checkout
       uses: actions/checkout@v4
@@ -29,7 +35,7 @@ jobs:
     - name: Upload IPA
       uses: actions/upload-artifact@v4
       with:
-        name: ESP32Clicker-IPA
+        name: ESP32Clicker-IPA-${{ matrix.os }}
         path: ESP32Clicker-unsigned.ipa
         retention-days: 30
         if-no-files-found: error
