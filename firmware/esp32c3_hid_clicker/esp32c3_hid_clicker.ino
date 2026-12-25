@@ -35,6 +35,7 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include "esp_partition.h"
+#include "esp_flash.h"
 #include <NimBLEDevice.h>
 #include <NimBLEServer.h>
 #include <NimBLEService.h>
@@ -373,6 +374,9 @@ static bool readNameFlashRaw(uint8_t* out, size_t outSize) {
   NameFlashCfg c;
   memset(&c, 0, sizeof(c));
   esp_err_t rerr = esp_partition_read(part, off, &c, sizeof(c));
+  uint8_t rawbuf[8]; memset(rawbuf, 0, 8);
+  esp_flash_read(esp_flash_default_chip, rawbuf, part->address + off, 8);
+  Serial.printf("[NAMECFG] READ part=%p addr=0x%X size=0x%X off=0x%X phys=0x%X raw8=%02X%02X%02X%02X %02X%02X%02X%02X\n", part, (unsigned)part->address, (unsigned)part->size, (unsigned)off, (unsigned)(part->address + off), rawbuf[0],rawbuf[1],rawbuf[2],rawbuf[3],rawbuf[4],rawbuf[5],rawbuf[6],rawbuf[7]);
   if (rerr != ESP_OK) { Serial.printf("[NAMECFG] read err %d\n", (int)rerr); return false; }
   if (c.magic != NAME_FLASH_MAGIC) { Serial.printf("[NAMECFG] magic mismatch %08X size=%u\n", (unsigned)c.magic, (unsigned)sizeof(NameFlashCfg)); return false; }
   uint32_t want = nameCfgCrcBytes(reinterpret_cast<const uint8_t*>(&c), 8, sizeof(NameFlashCfg));
@@ -392,9 +396,9 @@ static void writeNameFlashCfg(const String& name, bool randBoot) {
   strncpy(c.name, name.c_str(), sizeof(c.name) - 1);
   c.name[sizeof(c.name) - 1] = '\0';
   c.crc = nameCfgCrcBytes(reinterpret_cast<const uint8_t*>(&c), 8, sizeof(NameFlashCfg));
-  if (esp_partition_erase_range(part, off, 4096) == ESP_OK) {
-    esp_partition_write(part, off, &c, sizeof(c));
-  }
+  esp_err_t e1 = esp_partition_erase_range(part, off, 4096);
+  esp_err_t e2 = esp_partition_write(part, off, &c, sizeof(c));
+  Serial.printf("[NAMECFG] WRITE phys=0x%X erase=%d write=%d\n", (unsigned)(part->address + off), (int)e1, (int)e2);
 }
 
 // 应用并保存蓝牙名（广播名 UTF-8 长度限制在 18 字节内，确保 31 字节广播包不溢出，且不会截断半个汉字）
