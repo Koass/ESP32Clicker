@@ -367,11 +367,12 @@ static uint32_t nameCfgCrcBytes(const uint8_t* b, size_t startIdx, size_t totalL
 }
 
 static bool readNameFlashRaw(uint8_t* out, size_t outSize) {
-  const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "coredump");
+  const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "spiffs");
   if (!part || outSize < sizeof(NameFlashCfg)) { Serial.println("[NAMECFG] part null or size err"); return false; }
+  size_t off = part->size - 4096; // 使用 spiffs 末尾扇区，避开任何启动初始化
   NameFlashCfg c;
   memset(&c, 0, sizeof(c));
-  esp_err_t rerr = esp_partition_read(part, 0, &c, sizeof(c));
+  esp_err_t rerr = esp_partition_read(part, off, &c, sizeof(c));
   if (rerr != ESP_OK) { Serial.printf("[NAMECFG] read err %d\n", (int)rerr); return false; }
   if (c.magic != NAME_FLASH_MAGIC) { Serial.printf("[NAMECFG] magic mismatch %08X size=%u\n", (unsigned)c.magic, (unsigned)sizeof(NameFlashCfg)); return false; }
   uint32_t want = nameCfgCrcBytes(reinterpret_cast<const uint8_t*>(&c), 8, sizeof(NameFlashCfg));
@@ -381,8 +382,9 @@ static bool readNameFlashRaw(uint8_t* out, size_t outSize) {
 }
 
 static void writeNameFlashCfg(const String& name, bool randBoot) {
-  const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "coredump");
+  const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "spiffs");
   if (!part) return;
+  size_t off = part->size - 4096;
   NameFlashCfg c;
   memset(&c, 0, sizeof(c));
   c.magic = NAME_FLASH_MAGIC;
@@ -390,8 +392,8 @@ static void writeNameFlashCfg(const String& name, bool randBoot) {
   strncpy(c.name, name.c_str(), sizeof(c.name) - 1);
   c.name[sizeof(c.name) - 1] = '\0';
   c.crc = nameCfgCrcBytes(reinterpret_cast<const uint8_t*>(&c), 8, sizeof(NameFlashCfg));
-  if (esp_partition_erase_range(part, 0, 4096) == ESP_OK) {
-    esp_partition_write(part, 0, &c, sizeof(c));
+  if (esp_partition_erase_range(part, off, 4096) == ESP_OK) {
+    esp_partition_write(part, off, &c, sizeof(c));
   }
 }
 
