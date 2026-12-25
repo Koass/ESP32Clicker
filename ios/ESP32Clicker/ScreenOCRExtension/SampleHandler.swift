@@ -137,7 +137,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 default: armedStartEpochMs = nowMs
                 }
                 burstHoldUntilEpochMs = nil
-                burstExecuted = !newConfig.effectivePreAEnabled
+                if newConfig.effectiveExternalPreATiming && newConfig.effectivePreAEnabled {
+                    // 前置单A已由主App用 ESP32 本地 AT 任务预装：扩展不重复下发单A，只按本地时钟等到单A跑完再实时接管
+                    burstExecuted = true
+                    let startMs = armedStartEpochMs ?? nowMs
+                    let preADurMs = Double(newConfig.effectivePreACount * newConfig.effectivePreAIntervalMs)
+                    burstHoldUntilEpochMs = startMs + preADurMs + 180.0
+                } else {
+                    burstExecuted = !newConfig.effectivePreAEnabled
+                }
             }
             self.status.autoClickEffective = newConfig.autoClick
             self.status.keywordsEffective = (newConfig.triggerWordsText ?? "刷新") + " → " + (newConfig.targetWordsText ?? "立即支付")
@@ -187,7 +195,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         frameLock.lock()
         lastFrameTimestamp = Date().timeIntervalSince1970
         let nowTs = lastFrameTimestamp
-        if isProcessingFrame || (nowTs - lastFrameTime) < 0.25 {
+        if isProcessingFrame || (nowTs - lastFrameTime) < 0.15 {
             frameLock.unlock()
             return
         }
@@ -228,7 +236,25 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private func _runOCR(image: CGImage, nowTs: TimeInterval) {
         let currentConfig = config
-        if (nowTs - lastAnalyzedTime) < max(0.4, currentConfig.intervalSec) { return }
+        let earlyNowMs = nowTs * 1000.0
+        status.autoClickEffective = currentConfig.autoClick
+        status.bleDetail = bridgeDetailText
+        status.updatedAt = nowTs
+
+        if currentConfig.autoClick {
+            // 提前闸门：定时未到时不跑 OCR（不占用 CPU，也不占用节流计时，到点后第一帧立即识别）
+            if let armStart = armedStartEpochMs, earlyNowMs < armStart {
+                status.lastAction = String(format: "定时未到：约 %.2f 秒后触发", (armStart - earlyNowMs) / 1000.0)
+                return
+            }
+            // 前置单A执行中（含ESP32预装单A）：只等不识别，避免抢鼠标或抢CPU
+            if let holdUntil = burstHoldUntilEpochMs, earlyNowMs < holdUntil {
+                status.lastAction = String(format: "前置单A执行中，约 %.2f 秒后进入实时找字", (holdUntil - earlyNowMs) / 1000.0)
+                return
+            }
+        }
+
+        if (nowTs - lastAnalyzedTime) < max(0.2, currentConfig.intervalSec) { return }
         lastAnalyzedTime = nowTs
 
         let request = VNRecognizeTextRequest()

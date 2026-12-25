@@ -144,6 +144,11 @@ final class LiveOCRSyncHub: ObservableObject {
 
     func attachBLE(_ ble: BLEController) {
         bleRef = ble
+        // 让 BLE 对时（TIME）直接对准猫眼校准后的时间轴
+        ble.externalClockProvider = { [weak self] in
+            guard let self = self else { return Date().timeIntervalSince1970 * 1000.0 }
+            return self.calibratedNowEpochMs()
+        }
         if cmdServer == nil {
             let srv = LoopbackCommandServer { [weak self] cmd in
                 DispatchQueue.main.async {
@@ -242,15 +247,31 @@ final class LiveOCRSyncHub: ObservableObject {
     }
 
     func pushNow() {
-        if pushingManual { return }
+        if pushingManual || busy {
+            pushAgainAfterCurrent = true
+            return
+        }
         pushingManual = true
         pushConfig(manual: true)
+    }
+
+    private var pushAgainAfterCurrent = false
+
+    private func finishPushCycle() {
+        busy = false
+        pushingManual = false
+        if pushAgainAfterCurrent {
+            pushAgainAfterCurrent = false
+            DispatchQueue.main.async { [weak self] in
+                self?.pushNow()
+            }
+        }
     }
 
     private func pushConfig(manual: Bool) {
         busy = true
         guard let cfgData = try? JSONEncoder().encode(config) else {
-            busy = false; pushingManual = false
+            finishPushCycle()
             return
         }
         LoopbackHTTPClient.request(method: "POST", body: cfgData) { [weak self] resp in
@@ -258,13 +279,12 @@ final class LiveOCRSyncHub: ObservableObject {
             if resp != nil {
                 self.bridgeOnline = true
                 LoopbackHTTPClient.request(method: "GET") { stData in
-                    self.busy = false
-                    self.pushingManual = false
+                    self.finishPushCycle()
                     if let d = stData, let st = try? JSONDecoder().decode(LiveOCRStatus.self, from: d) {
                         self.statusObj = st
                         self.bridgeOnline = true
                         self.syncNote = "实时扩展在线：配置已自动同步"
-                        if manual {
+                        if manual && !self.pushAgainAfterCurrent {
                             let stateText = st.autoClickEffective == true ? "已开启" : "未开启"
                             self.manualSyncResult = "同步成功！扩展当前自动点击：\(stateText)"
                         }
@@ -273,8 +293,7 @@ final class LiveOCRSyncHub: ObservableObject {
                     }
                 }
             } else {
-                self.busy = false
-                self.pushingManual = false
+                self.finishPushCycle()
                 self.bridgeOnline = false
                 self.syncNote = "等待扩展运行：请先点蓝色按钮开启屏幕直播"
                 if manual {
@@ -307,6 +326,7 @@ final class LiveOCRSyncHub: ObservableObject {
         pureATimer?.invalidate()
         pureATimer = nil
         config.autoClick = false
+        config.externalPreATiming = false
         pushNow()
         testActionSilent("stop_click")
     }
@@ -414,11 +434,45 @@ final class LiveOCRSyncHub: ObservableObject {
             manualSyncResult = "蓝牙未连接：请先连接鼠标再开始单A"
             return
         }
-        ble.stopAutoClick()
+        // 固件 startJob 自身会先停旧任务，直接发一条 AUTOAT 比先发 STOP 再发 AUTOAT 更快
         ble.startPositionAutoClick(xPercent: x, yPercent: y, intervalMs: intervalMs, times: times)
         let cntStr = times == 0 ? "无限循环" : String(times) + "次"
         manualSyncResult = "纯单A已开始：(\(Int(x)),\(Int(y))) 间隔\(intervalMs)ms " + cntStr
         statusObj.lastAction = manualSyncResult
+    }
+
+    /// 把定时任务提前预装进 ESP32 本地微秒定时器（先用猫眼校准时间对时，再下发 AT 准点任务）
+    /// 到点由 ESP32 本地按下，不再经过手机 OCR、回环网络和蓝牙临时发送，彻底消除到点延迟。
+    func preloadExactJobOnESP32(targetMaoyanMs: Int64, intervalMs: Int, times: Int, x: Double, y: Double) -> Bool {
+        guard let ble = bleRef, ble.isChannelReady else {
+            manualSyncResult = "蓝牙未连接：无法预装到 ESP32 准点任务"
+            return false
+        }
+        pureATimer?.invalidate()
+        pureATimer = nil
+        config.autoClick = false
+        // 静默通知扩展暂停自动点击（不占用手动推送锁、不覆盖下方预装进度提示）
+        if let data = try? JSONEncoder().encode(config) {
+            LoopbackHTTPClient.request(method: "POST", body: data) { _ in }
+        }
+        ble.stopAutoClick()
+        manualSyncResult = "正在预装准点任务到 ESP32（先按猫眼时间对时，再下发AT）…"
+        statusObj.lastAction = "准点任务预装中：到点由 ESP32 本地微秒计时器直接按下"
+        let ivClamped = max(30, intervalMs)
+        let cntClamped = max(0, times)
+        let xRaw = BLEController.percentToRaw(x)
+        let yRaw = BLEController.percentToRaw(y)
+        ble.syncClockWithDevice { [weak self, weak ble] ok in
+            guard let self = self else { return }
+            if ok, let b = ble {
+                b.send("AT \(targetMaoyanMs) \(ivClamped) \(cntClamped) \(xRaw) \(yRaw)")
+                self.manualSyncResult = "已下发 ESP32 准点定时任务！下方「蓝牙回执」出现 OK AT in 即预装成功，到点由 ESP32 本地直接按下"
+                self.statusObj.lastAction = self.manualSyncResult
+            } else {
+                self.manualSyncResult = "预装失败：ESP32 对时超时，请检查蓝牙连接后重试（或时间改近一点）"
+            }
+        }
+        return true
     }
 
     func schedulePureSingleA(fireEpochMs: Double, x: Double, y: Double, intervalMs: Int, times: Int) {

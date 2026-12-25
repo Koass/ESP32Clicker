@@ -47,6 +47,8 @@ final class BLEController: NSObject, ObservableObject {
     @Published var clockSyncStatus = "尚未对时"
     @Published var clockResidualMs: Int? = nil
     @Published var scheduledTargetEpochMs: Int64 = 0
+    // 外部校准时钟（接入后，ESP32 对时会直接对准猫眼校准后的时间）
+    var externalClockProvider: (() -> Double)? = nil
 
     private var centralManager: CBCentralManager!
     private var connectedPeripheral: CBPeripheral?
@@ -78,6 +80,7 @@ final class BLEController: NSObject, ObservableObject {
     }
 
     private func nowEpochMsDouble() -> Double {
+        if let provider = externalClockProvider { return provider() }
         return Date().timeIntervalSince1970 * 1000.0
     }
 

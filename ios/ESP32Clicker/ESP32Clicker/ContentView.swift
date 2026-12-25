@@ -119,7 +119,7 @@ struct HomeMergedView: View {
         hub.config.actionX = doubleFrom(actXText, fallback: 85, minV: 0, maxV: 100)
         hub.config.actionY = doubleFrom(actYText, fallback: 92, minV: 0, maxV: 100)
         hub.config.globalClickGapSec = max(0, min(60, doubleFrom(gapSecText, fallback: 0, minV: 0, maxV: 60)))
-        hub.config.intervalSec = max(0.3, min(10, doubleFrom(scanSecText, fallback: 0.5, minV: 0.3, maxV: 10)))
+        hub.config.intervalSec = max(0.2, min(10, doubleFrom(scanSecText, fallback: 0.5, minV: 0.2, maxV: 10)))
         hub.config.cooldownSec = 0
         hub.config.clickIntervalMs = intFrom(holdMsText, fallback: 200, minV: 50, maxV: 2000)
         hub.config.clickTimes = intFrom(tapTimesText, fallback: 2, minV: 1, maxV: 20)
@@ -178,11 +178,11 @@ struct HomeMergedView: View {
     private func modeHintText() -> String {
         switch execMode {
         case 1:
-            return "当前：只点单A（次数填 0 = 一直循环点直到按「停止」），只需连蓝牙、不用开抓屏。"
+            return "当前：只点单A。定时开始会提前把任务预装进 ESP32，到点由板子直接准点按下（次数0=无限）。"
         case 2:
-            return "当前：跳过单A，到点直接实时识别找字（需先点蓝钮开抓屏）。"
+            return "当前：跳过单A，到点直接实时识别找字（到点前不跑OCR，到点后第一帧立即识别）。"
         default:
-            return "当前：到点先按次数点单A，点完自动进入实时找字（需先点蓝钮开抓屏）。"
+            return "当前：定时时第一步单A预装进 ESP32 准点按下，点完自动进入实时找字（需先开抓屏）。"
         }
     }
 
@@ -217,23 +217,53 @@ struct HomeMergedView: View {
             let y = doubleFrom(ayText, fallback: 92, minV: 0, maxV: 100)
             hub.config.preACount = cnt
             hub.config.preAIntervalMs = iv
+            hub.config.externalPreATiming = false
+            let remainMs = Double(targetMsVal) - hub.calibratedNowEpochMs()
+            if timed && remainMs > 1800 {
+                // 提前预装进 ESP32 本地微秒定时器，到点准点按下，零蓝牙延迟
+                if hub.preloadExactJobOnESP32(targetMaoyanMs: targetMsVal, intervalMs: iv, times: cnt, x: x, y: y) {
+                    return
+                }
+            }
+            ble.stopAutoClick()
             if timed {
                 hub.schedulePureSingleA(fireEpochMs: Double(targetMsVal), x: x, y: y, intervalMs: iv, times: cnt)
             } else {
                 hub.startPureSingleA(x: x, y: y, intervalMs: iv, times: cnt)
             }
         } else if execMode == 0 {
-            ble.stopAutoClick()
+            let preCnt = max(1, intFrom(preCountText, fallback: 35, minV: 0, maxV: 100000))
+            let preIv = intFrom(aIvText, fallback: 120, minV: 30, maxV: 10000)
+            let px = doubleFrom(axText, fallback: 85, minV: 0, maxV: 100)
+            let py = doubleFrom(ayText, fallback: 92, minV: 0, maxV: 100)
             hub.config.preAEnabled = true
-            hub.config.preACount = max(1, intFrom(preCountText, fallback: 35, minV: 0, maxV: 100000))
+            hub.config.preACount = preCnt
+            hub.config.preAIntervalMs = preIv
+            hub.config.preAX = px
+            hub.config.preAY = py
+            let remainMs = Double(targetMsVal) - hub.calibratedNowEpochMs()
+            if timed && remainMs > 1800 {
+                // 第一步单A预装到 ESP32 准点按下；扩展等单A跑完后再进入实时找字
+                if hub.preloadExactJobOnESP32(targetMaoyanMs: targetMsVal, intervalMs: preIv, times: preCnt, x: px, y: py) {
+                    hub.config.externalPreATiming = true
+                    hub.config.preAEnabled = true
+                    hub.armLiveNow(mode: 2, delaySec: 0, targetActualMs: armLocalTargetMs, burstCmd: nil, burstEnabled: false)
+                    return
+                }
+            }
+            ble.stopAutoClick()
+            hub.config.externalPreATiming = false
             hub.armLiveNow(mode: timed ? 2 : 0, delaySec: 0, targetActualMs: armLocalTargetMs, burstCmd: nil, burstEnabled: true)
             hub.config.preAEnabled = true
+            hub.config.externalPreATiming = false
             hub.pushNow()
         } else {
             ble.stopAutoClick()
             hub.config.preAEnabled = false
+            hub.config.externalPreATiming = false
             hub.armLiveNow(mode: timed ? 2 : 0, delaySec: 0, targetActualMs: armLocalTargetMs, burstCmd: nil, burstEnabled: false)
             hub.config.preAEnabled = false
+            hub.config.externalPreATiming = false
             hub.pushNow()
         }
     }
@@ -500,6 +530,7 @@ struct HomeMergedView: View {
             .background(Color.red).cornerRadius(8).listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
             VStack(alignment: .leading, spacing: 3) {
                 Text(hub.manualSyncResult).font(.caption).foregroundColor(.blue)
+                Text("蓝牙回执：" + ble.lastReply).font(.caption2).foregroundColor(.purple)
                 Text(hub.statusObj.lastHit).font(.caption)
                 Text(hub.statusObj.lastAction).font(.caption).foregroundColor(.blue)
                 Text(statusFootLine).font(.caption2).foregroundColor(.secondary)

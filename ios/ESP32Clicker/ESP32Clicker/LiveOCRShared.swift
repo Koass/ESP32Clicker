@@ -65,6 +65,7 @@ struct LiveOCRConfig: Codable {
     var preAY: Double? = nil
     var preAIntervalMs: Int? = nil
     var preACount: Int? = nil
+    var externalPreATiming: Bool? = nil   // true=前置单A已由主App预装到ESP32本地AT任务，扩展不重复下发只等hold结束
 
     var effectiveClickFixedPos: Bool {
         clickFixedPos ?? true // 默认使用规则右侧坐标点击，可切换为点文字本身
@@ -100,6 +101,7 @@ struct LiveOCRConfig: Codable {
     }
 
     var effectivePreAEnabled: Bool { preAEnabled ?? true }
+    var effectiveExternalPreATiming: Bool { externalPreATiming ?? false }
     var effectivePreAX: Double { min(100.0, max(0.0, preAX ?? 85.0)) }
     var effectivePreAY: Double { min(100.0, max(0.0, preAY ?? 92.0)) }
     var effectivePreAIntervalMs: Int { max(30, min(10000, preAIntervalMs ?? 120)) }
