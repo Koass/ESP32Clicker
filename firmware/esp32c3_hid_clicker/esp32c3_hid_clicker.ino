@@ -43,6 +43,11 @@
 
 #define DEVICE_NAME   "ESP32-Mouse"
 static String g_deviceName = String(DEVICE_NAME);
+static bool g_randBootFlag = false;
+#define NAME_CFG_MAGIC 0x4D4E3234UL
+RTC_DATA_ATTR static uint32_t g_nameCfgMagic = 0;
+RTC_DATA_ATTR static char g_rtcName[24] = {0};
+RTC_DATA_ATTR static uint8_t g_rtcRandBoot = 0;
 #define BOOT_PIN      9
 
 #define NUS_SERVICE_UUID "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -372,11 +377,17 @@ bool applyDeviceName(const String& rawName, bool persist, bool reply) {
   }
 
   g_deviceName = clean;
+  // 先写 RTC 慢速内存（不受 NVS 满影响，重启不丢），再尽力写 NVS
+  strncpy(g_rtcName, g_deviceName.c_str(), sizeof(g_rtcName) - 1);
+  g_rtcName[sizeof(g_rtcName) - 1] = '\0';
+  g_nameCfgMagic = NAME_CFG_MAGIC;
   if (persist) {
     Preferences prefs;
-    prefs.begin("btname", false);
-    prefs.putString("custom", g_deviceName);
-    prefs.end();
+    if (prefs.begin("btname", false)) {
+      prefs.putString("custom", g_deviceName);
+      prefs.putBool("randBoot", g_randBootFlag);
+      prefs.end();
+    }
   }
 
   if (reply) notifyText("OK NAME " + g_deviceName);
@@ -411,20 +422,20 @@ void handleCommand(String rawLine) {
     String arg = rawLine.substring(8);
     arg.trim();
     bool on = (arg == "1" || arg.equalsIgnoreCase("ON") || arg.equalsIgnoreCase("true"));
+    g_randBootFlag = on;
+    g_rtcRandBoot = on ? 1 : 0;
+    g_nameCfgMagic = NAME_CFG_MAGIC;
     Preferences prefs;
-    prefs.begin("btname", false);
-    prefs.putBool("randBoot", on);
-    prefs.end();
+    if (prefs.begin("btname", false)) {
+      prefs.putBool("randBoot", on);
+      prefs.end();
+    }
     notifyText(String("OK RANDBOOT ") + (on ? "1" : "0"));
     return;
   }
   if (rawLine.equalsIgnoreCase("GETNAME")) {
-    Preferences prefs;
-    prefs.begin("btname", true);
-    bool rb = prefs.getBool("randBoot", false);
-    prefs.end();
     notifyText("OK NAME " + g_deviceName);
-    notifyText(String("OK RANDBOOT ") + (rb ? "1" : "0"));
+    notifyText(String("OK RANDBOOT ") + (g_randBootFlag ? "1" : "0"));
     return;
   }
 
@@ -894,17 +905,35 @@ void setup() {
   Serial.println("=== ESP32-C3 HID Clicker v2.4 启动（支持随机蓝牙名） ===");
 
   {
-    Preferences prefs;
-    prefs.begin("btname", false);
-    bool randBoot = prefs.getBool("randBoot", false);
-    String savedName = prefs.getString("custom", "");
-    if (randBoot) {
-      g_deviceName = makeRandomMouseName();
-      prefs.putString("custom", g_deviceName);
-    } else if (savedName.length() > 0 && savedName.length() <= 18) {
+    String savedName = "";
+    bool randBoot = false;
+    if (g_nameCfgMagic == NAME_CFG_MAGIC) {
+      // RTC 内存有效（软件重启/看门狗重启后仍保留）
+      randBoot = (g_rtcRandBoot != 0);
+      savedName = String(g_rtcName);
+    } else {
+      // 冷启动：尝试读 NVS（若 NVS 满则使用默认名）
+      Preferences prefs;
+      if (prefs.begin("btname", true)) {
+        randBoot = prefs.getBool("randBoot", false);
+        savedName = prefs.getString("custom", "");
+        prefs.end();
+      }
+    }
+    g_randBootFlag = randBoot;
+    g_rtcRandBoot = randBoot ? 1 : 0;
+    if (randBoot || savedName.length() == 0 || savedName.length() > 18) {
+      if (randBoot) {
+        g_deviceName = makeRandomMouseName();
+      } else {
+        g_deviceName = String(DEVICE_NAME);
+      }
+    } else {
       g_deviceName = savedName;
     }
-    prefs.end();
+    strncpy(g_rtcName, g_deviceName.c_str(), sizeof(g_rtcName) - 1);
+    g_rtcName[sizeof(g_rtcName) - 1] = '\0';
+    g_nameCfgMagic = NAME_CFG_MAGIC;
   }
 
   NimBLEDevice::init(g_deviceName.c_str());
