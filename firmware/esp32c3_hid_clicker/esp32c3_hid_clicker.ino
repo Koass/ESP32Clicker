@@ -488,6 +488,9 @@ void handleCommand(String rawLine) {
   if (rawLine.equalsIgnoreCase("GETNAME")) {
     notifyText("OK NAME " + g_deviceName);
     notifyText(String("OK RANDBOOT ") + (g_randBootFlag ? "1" : "0"));
+    NameFlashCfg fc;
+    bool okf = readNameFlashRaw(reinterpret_cast<uint8_t*>(&fc), sizeof(fc));
+    notifyText(String("OK FLASHCHK ") + (okf ? "OK " : "BAD ") + (okf ? String(fc.name) : String("none")));
     return;
   }
 
