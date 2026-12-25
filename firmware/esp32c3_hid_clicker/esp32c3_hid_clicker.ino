@@ -34,6 +34,7 @@
 
 #include <Arduino.h>
 #include <Preferences.h>
+#include "esp_partition.h"
 #include <NimBLEDevice.h>
 #include <NimBLEServer.h>
 #include <NimBLEService.h>
@@ -346,6 +347,49 @@ String makeRandomMouseName() {
   return out;
 }
 
+// 名字配置存到闲置的 coredump 分区首扇区（完全不占用/不碰已接近满的 NVS，断电重启也保留）
+struct NameFlashCfg {
+  uint32_t magic;
+  uint32_t crc;
+  uint8_t randBoot;
+  char name[19];
+  uint8_t reserved[6];
+};
+#define NAME_FLASH_MAGIC 0x4D4E3246UL
+
+static uint32_t nameCfgCrc(const NameFlashCfg& c) {
+  const uint8_t* b = reinterpret_cast<const uint8_t*>(&c);
+  uint32_t h = 2166136261u;
+  for (size_t i = 8; i < sizeof(NameFlashCfg); i++) {
+    h ^= b[i];
+    h *= 16777619u;
+  }
+  return h;
+}
+
+static bool readNameFlashCfg(NameFlashCfg& out) {
+  const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "coredump");
+  if (!part) return false;
+  if (esp_partition_read(part, 0, &out, sizeof(out)) != ESP_OK) return false;
+  if (out.magic != NAME_FLASH_MAGIC) return false;
+  return out.crc == nameCfgCrc(out);
+}
+
+static void writeNameFlashCfg(const String& name, bool randBoot) {
+  const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "coredump");
+  if (!part) return;
+  NameFlashCfg c;
+  memset(&c, 0, sizeof(c));
+  c.magic = NAME_FLASH_MAGIC;
+  c.randBoot = randBoot ? 1 : 0;
+  strncpy(c.name, name.c_str(), sizeof(c.name) - 1);
+  c.name[sizeof(c.name) - 1] = '\0';
+  c.crc = nameCfgCrc(c);
+  if (esp_partition_erase_range(part, 0, 4096) == ESP_OK) {
+    esp_partition_write(part, 0, &c, sizeof(c));
+  }
+}
+
 // 应用并保存蓝牙名（广播名 UTF-8 长度限制在 18 字节内，确保 31 字节广播包不溢出，且不会截断半个汉字）
 bool applyDeviceName(const String& rawName, bool persist, bool reply) {
   String clean = rawName;
@@ -377,17 +421,11 @@ bool applyDeviceName(const String& rawName, bool persist, bool reply) {
   }
 
   g_deviceName = clean;
-  // 先写 RTC 慢速内存（不受 NVS 满影响，重启不丢），再尽力写 NVS
   strncpy(g_rtcName, g_deviceName.c_str(), sizeof(g_rtcName) - 1);
   g_rtcName[sizeof(g_rtcName) - 1] = '\0';
   g_nameCfgMagic = NAME_CFG_MAGIC;
   if (persist) {
-    Preferences prefs;
-    if (prefs.begin("btname", false)) {
-      prefs.putString("custom", g_deviceName);
-      prefs.putBool("randBoot", g_randBootFlag);
-      prefs.end();
-    }
+    writeNameFlashCfg(g_deviceName, g_randBootFlag);
   }
 
   if (reply) notifyText("OK NAME " + g_deviceName);
@@ -425,12 +463,15 @@ void handleCommand(String rawLine) {
     g_randBootFlag = on;
     g_rtcRandBoot = on ? 1 : 0;
     g_nameCfgMagic = NAME_CFG_MAGIC;
-    Preferences prefs;
-    if (prefs.begin("btname", false)) {
-      prefs.putBool("randBoot", on);
-      prefs.end();
-    }
+    writeNameFlashCfg(g_deviceName, g_randBootFlag);
     notifyText(String("OK RANDBOOT ") + (on ? "1" : "0"));
+    return;
+  }
+  if (rawLine.equalsIgnoreCase("RESTART")) {
+    notifyText("OK RESTART rebooting");
+    Serial.flush();
+    delay(200);
+    esp_restart();
     return;
   }
   if (rawLine.equalsIgnoreCase("GETNAME")) {
@@ -907,12 +948,11 @@ void setup() {
   {
     String savedName = "";
     bool randBoot = false;
-    if (g_nameCfgMagic == NAME_CFG_MAGIC) {
-      // RTC 内存有效（软件重启/看门狗重启后仍保留）
-      randBoot = (g_rtcRandBoot != 0);
-      savedName = String(g_rtcName);
+    NameFlashCfg fc;
+    if (readNameFlashCfg(fc)) {
+      randBoot = (fc.randBoot != 0);
+      savedName = String(fc.name);
     } else {
-      // 冷启动：尝试读 NVS（若 NVS 满则使用默认名）
       Preferences prefs;
       if (prefs.begin("btname", true)) {
         randBoot = prefs.getBool("randBoot", false);
@@ -921,19 +961,14 @@ void setup() {
       }
     }
     g_randBootFlag = randBoot;
-    g_rtcRandBoot = randBoot ? 1 : 0;
-    if (randBoot || savedName.length() == 0 || savedName.length() > 18) {
-      if (randBoot) {
-        g_deviceName = makeRandomMouseName();
-      } else {
-        g_deviceName = String(DEVICE_NAME);
-      }
-    } else {
+    if (randBoot) {
+      g_deviceName = makeRandomMouseName();
+    } else if (savedName.length() > 0 && savedName.length() <= 18) {
       g_deviceName = savedName;
+    } else {
+      g_deviceName = String(DEVICE_NAME);
     }
-    strncpy(g_rtcName, g_deviceName.c_str(), sizeof(g_rtcName) - 1);
-    g_rtcName[sizeof(g_rtcName) - 1] = '\0';
-    g_nameCfgMagic = NAME_CFG_MAGIC;
+    writeNameFlashCfg(g_deviceName, g_randBootFlag);
   }
 
   NimBLEDevice::init(g_deviceName.c_str());
