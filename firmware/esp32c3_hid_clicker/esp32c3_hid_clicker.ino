@@ -33,6 +33,7 @@
  */
 
 #include <Arduino.h>
+#include <Preferences.h>
 #include <NimBLEDevice.h>
 #include <NimBLEServer.h>
 #include <NimBLEService.h>
@@ -41,6 +42,7 @@
 #include <NimBLEHIDDevice.h>
 
 #define DEVICE_NAME   "ESP32-Mouse"
+static String g_deviceName = String(DEVICE_NAME);
 #define BOOT_PIN      9
 
 #define NUS_SERVICE_UUID "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -328,7 +330,105 @@ void tapRelativeImmediate() {
   sendRelReport(0x00, 0, 0, 0);
 }
 
-void handleCommand(String cmd) {
+// 生成随机蓝牙名：Mouse- 加 4 位随机字母数字（不含易混淆的 O/0/I/1）
+String makeRandomMouseName() {
+  const char* chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  size_t n = strlen(chars);
+  String out = "Mouse-";
+  for (int i = 0; i < 4; i++) {
+    out += chars[esp_random() % n];
+  }
+  return out;
+}
+
+// 应用并保存蓝牙名（广播名 UTF-8 长度限制在 18 字节内，确保 31 字节广播包不溢出，且不会截断半个汉字）
+bool applyDeviceName(const String& rawName, bool persist, bool reply) {
+  String clean = rawName;
+  clean.trim();
+  String filtered = "";
+  for (size_t i = 0; i < clean.length(); i++) {
+    uint8_t b = (uint8_t)clean[i];
+    if (b >= 32 && b != '\n' && b != '\r') filtered += (char)b;
+  }
+  clean = filtered;
+
+  int blen = clean.length();
+  int cut = 0, i = 0;
+  while (i < blen) {
+    uint8_t b = (uint8_t)clean[i];
+    int cb = 1;
+    if ((b & 0x80) == 0) cb = 1;
+    else if ((b & 0xE0) == 0xC0) cb = 2;
+    else if ((b & 0xF0) == 0xE0) cb = 3;
+    else if ((b & 0xF8) == 0xF0) cb = 4;
+    if (cut + cb > 18) break;
+    cut += cb;
+    i += cb;
+  }
+  clean = clean.substring(0, cut);
+  if (clean.length() == 0) {
+    if (reply) notifyText("ERR empty name");
+    return false;
+  }
+
+  g_deviceName = clean;
+  if (persist) {
+    Preferences prefs;
+    prefs.begin("btname", false);
+    prefs.putString("custom", g_deviceName);
+    prefs.end();
+  }
+
+  if (reply) notifyText("OK NAME " + g_deviceName);
+
+  // 更新 GAP 设备名与广播名，不断开当前 NUS 连接
+  NimBLEDevice::setDeviceName(g_deviceName.c_str());
+  NimBLEAdvertising* pAdv = NimBLEDevice::getAdvertising();
+  if (pAdv != nullptr) {
+    bool wasAdv = pAdv->isAdvertising();
+    pAdv->stop();
+    pAdv->setName(g_deviceName.c_str());
+    if (wasAdv) pAdv->start();
+  }
+  Serial.println("[BT] 蓝牙名已更新为: " + g_deviceName);
+  return true;
+}
+
+void handleCommand(String rawLine) {
+  rawLine.trim();
+  if (rawLine.length() == 0) return;
+
+  // 保留原始大小写处理名字相关指令
+  if (rawLine.length() > 5 && rawLine.substring(0, 5).equalsIgnoreCase("NAME ")) {
+    applyDeviceName(rawLine.substring(5), true, true);
+    return;
+  }
+  if (rawLine.equalsIgnoreCase("RANDNAME")) {
+    applyDeviceName(makeRandomMouseName(), true, true);
+    return;
+  }
+  if (rawLine.length() >= 8 && rawLine.substring(0, 8).equalsIgnoreCase("RANDBOOT")) {
+    String arg = rawLine.substring(8);
+    arg.trim();
+    bool on = (arg == "1" || arg.equalsIgnoreCase("ON") || arg.equalsIgnoreCase("true"));
+    Preferences prefs;
+    prefs.begin("btname", false);
+    prefs.putBool("randBoot", on);
+    prefs.end();
+    notifyText(String("OK RANDBOOT ") + (on ? "1" : "0"));
+    return;
+  }
+  if (rawLine.equalsIgnoreCase("GETNAME")) {
+    Preferences prefs;
+    prefs.begin("btname", true);
+    bool rb = prefs.getBool("randBoot", false);
+    prefs.end();
+    notifyText("OK NAME " + g_deviceName);
+    notifyText(String("OK RANDBOOT ") + (rb ? "1" : "0"));
+    return;
+  }
+
+  String cmd = rawLine;
   cmd.trim();
   if (cmd.length() == 0) return;
   cmd.toUpperCase();
@@ -791,9 +891,23 @@ void setup() {
   delay(200);
   pinMode(BOOT_PIN, INPUT_PULLUP);
 
-  Serial.println("=== ESP32-C3 HID Clicker v2.3 启动 ===");
+  Serial.println("=== ESP32-C3 HID Clicker v2.4 启动（支持随机蓝牙名） ===");
 
-  NimBLEDevice::init(DEVICE_NAME);
+  {
+    Preferences prefs;
+    prefs.begin("btname", false);
+    bool randBoot = prefs.getBool("randBoot", false);
+    String savedName = prefs.getString("custom", "");
+    if (randBoot) {
+      g_deviceName = makeRandomMouseName();
+      prefs.putString("custom", g_deviceName);
+    } else if (savedName.length() > 0 && savedName.length() <= 18) {
+      g_deviceName = savedName;
+    }
+    prefs.end();
+  }
+
+  NimBLEDevice::init(g_deviceName.c_str());
   NimBLEDevice::setSecurityAuth(true, false, true);
 
   NimBLEServer* pServer = NimBLEDevice::createServer();
@@ -819,10 +933,10 @@ void setup() {
   auto pAdv = NimBLEDevice::getAdvertising();
   pAdv->addServiceUUID(hid->getHidService()->getUUID());
   pAdv->setAppearance(HID_MOUSE);
-  pAdv->setName(DEVICE_NAME);
+  pAdv->setName(g_deviceName.c_str());
   pAdv->start();
 
-  Serial.println("广播已开启：设备名 ESP32-Mouse");
+  Serial.println("广播已开启：设备名 " + g_deviceName);
   Serial.println("新功能指令：ABSEQ / ATABSEQ / DUAL / ATDUAL / TAPAT / TIME / NOW / AT / CLEARBONDS");
 }
 

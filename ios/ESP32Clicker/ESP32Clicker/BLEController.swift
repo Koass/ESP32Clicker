@@ -38,6 +38,8 @@ final class BLEController: NSObject, ObservableObject {
     @Published var lastReply = "暂无"
     @Published var lastSentCommand = "尚未发送"
     @Published var pairingErrorHint = false
+    @Published var lastKnownBoardName: String = UserDefaults.standard.string(forKey: "preferredMouseBLEName") ?? "ESP32-Mouse"
+    @Published var randomNameOnBoot = false
     @Published var discoveredDevices: [DiscoveredDevice] = []
     @Published var logs: [LogItem] = []
 
@@ -96,7 +98,7 @@ final class BLEController: NSObject, ObservableObject {
         discoveredDevices.removeAll()
 
         let alreadyConnected = centralManager.retrieveConnectedPeripherals(withServices: [hidServiceUUID])
-        for p in alreadyConnected where p.name == Self.targetDeviceName {
+        for p in alreadyConnected where isPreferredMouseName(p.name ?? "") {
             appendLog("发现系统已连接的鼠标设备：\(p.name ?? "")，直接接入控制通道")
             connect(to: p)
             return
@@ -169,6 +171,61 @@ final class BLEController: NSObject, ObservableObject {
     }
 
     func sendTestPing() { send("PING") }
+
+    private var preferredBLEName: String {
+        UserDefaults.standard.string(forKey: "preferredMouseBLEName") ?? ""
+    }
+
+    // 识别我们的鼠标板子：默认名、随机名前缀 Mouse-、或本机保存过的自定义蓝牙名
+    private func isPreferredMouseName(_ name: String) -> Bool {
+        if name == Self.targetDeviceName || name.hasPrefix("Mouse-") { return true }
+        let pref = preferredBLEName
+        if !pref.isEmpty && name == pref { return true }
+        return false
+    }
+
+    // 发送改名指令到 ESP32（固件会保存到 Flash，重启后仍保持该名字）
+    func renameBoard(to raw: String) {
+        var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        t = t.components(separatedBy: CharacterSet(charactersIn: "\n\r")).joined()
+        guard t.utf8.count > 0 else {
+            appendLog("改名失败：名字不能为空")
+            return
+        }
+        guard t.utf8.count <= 18 else {
+            appendLog("改名失败：名字太长，请控制在 18 字节内（约 6 个汉字或 18 个英文字母）")
+            return
+        }
+        guard isChannelReady else {
+            appendLog("改名失败：请先连接鼠标控制通道")
+            return
+        }
+        send("NAME " + t)
+        appendLog("已发送改名指令：NAME " + t)
+    }
+
+    // 在 App 端生成随机名字并发给板子保存（生成 Mouse-XXXX 风格，便于在蓝牙列表里认出是自己的鼠标）
+    func randomizeBoardName() -> String {
+        let chars = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+        let suffix = String((0..<4).map { _ in chars[Int.random(in: 0..<chars.count)] })
+        let nm = "Mouse-" + suffix
+        renameBoard(to: nm)
+        return nm
+    }
+
+    func setRandomNameOnBoot(_ enabled: Bool) {
+        randomNameOnBoot = enabled
+        guard isChannelReady else {
+            appendLog("请先连接鼠标再设置开机随机名字")
+            return
+        }
+        send("RANDBOOT \(enabled ? 1 : 0)")
+    }
+
+    func queryBoardName() {
+        guard isChannelReady else { return }
+        send("GETNAME")
+    }
     func tap() { send("TAP") }
     func move(dx: Int, dy: Int) { send("MOVE \(dx) \(dy)") }
     func moveClick(dx: Int, dy: Int) { send("MOVECLICK \(dx) \(dy)") }
@@ -518,7 +575,7 @@ extension BLEController: CBCentralManagerDelegate {
         let name = advName ?? peripheral.name ?? ""
         guard !name.isEmpty else { return }
 
-        let isTarget = (name == Self.targetDeviceName)
+        let isTarget = isPreferredMouseName(name)
         let item = DiscoveredDevice(id: peripheral.identifier, peripheral: peripheral,
                                     name: name, rssi: RSSI.intValue, isTargetName: isTarget)
         if let idx = discoveredDevices.firstIndex(where: { $0.id == peripheral.identifier }) {
@@ -614,10 +671,13 @@ extension BLEController: CBPeripheralDelegate {
         if rxCharacteristic != nil && txCharacteristic != nil {
             isChannelReady = true
             pairingErrorHint = false
-            connectedDeviceName = peripheral.name ?? Self.targetDeviceName
+            let pname = peripheral.name ?? Self.targetDeviceName
+            connectedDeviceName = pname
+            lastKnownBoardName = pname
             statusText = "已连接控制通道，可以发送指令"
             appendLog("NUS 控制通道就绪！")
             send("PING")
+            send("GETNAME")
             // 连接就绪后自动对时一次，确保定时点击随时可用
             syncClockWithDevice()
         } else {
@@ -643,7 +703,17 @@ extension BLEController: CBPeripheralDelegate {
             lastReply = clean
             appendLog("← \(clean)")
 
-            if clean.hasPrefix("OK CLEARBONDS") {
+            if clean.hasPrefix("OK NAME ") {
+                let nm = String(clean.dropFirst("OK NAME ".count)).trimmingCharacters(in: .whitespaces)
+                if !nm.isEmpty {
+                    lastKnownBoardName = nm
+                    connectedDeviceName = nm
+                    UserDefaults.standard.set(nm, forKey: "preferredMouseBLEName")
+                    appendLog("蓝牙名已同步：\(nm)")
+                }
+            } else if clean.hasPrefix("OK RANDBOOT ") {
+                randomNameOnBoot = clean.hasSuffix("1")
+            } else if clean.hasPrefix("OK CLEARBONDS") {
                 clockSynced = false
             }
             if clean.hasPrefix("OK TIME") || clean.hasPrefix("OK NOW") {

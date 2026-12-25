@@ -32,6 +32,7 @@ struct HomeMergedView: View {
     @State private var targetText: String = "立即支付"
     @State private var showWordsList = false
     @State private var showParamsList = false
+    @State private var btNameText: String = ""
 
     // 点击参数（只属于「保存参数 / 读取参数」，一行一个参数）
     @State private var axText: String = "85"
@@ -314,8 +315,12 @@ struct HomeMergedView: View {
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())
+        .onReceive(ble.$lastKnownBoardName) { nm in
+            if !nm.isEmpty { self.btNameText = nm }
+        }
         .onAppear {
             hub.attachBLE(ble)
+            btNameText = ble.lastKnownBoardName
             trigText = hub.config.triggerWordsText ?? "刷新"
             targetText = hub.config.targetWordsText ?? "立即支付"
             axText = fmtNum(hub.config.effectivePreAX)
@@ -399,6 +404,21 @@ struct HomeMergedView: View {
                     if ble.isChannelReady { ble.disconnect() } else { ble.startScanning() }
                 }.font(.caption).buttonStyle(.borderedProminent)
             }.disabled(!ble.isBluetoothReady)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    TextField("蓝牙名(≤6汉字/18字母)", text: $btNameText).font(.caption).textFieldStyle(.roundedBorder)
+                    Button("随机一个") {
+                        let nm = ble.randomizeBoardName()
+                        self.btNameText = nm
+                    }.font(.caption2).buttonStyle(.borderedProminent)
+                    Button("改名") { ble.renameBoard(to: btNameText) }.font(.caption2).buttonStyle(.bordered)
+                }
+                HStack(spacing: 8) {
+                    Toggle("每次开机随机蓝牙名", isOn: Binding(get: { ble.randomNameOnBoot }, set: { ble.setRandomNameOnBoot($0) })).font(.caption2)
+                    Button("读取") { ble.queryBoardName() }.font(.caption2)
+                }
+                Text("当前板子名：" + ble.lastKnownBoardName + "（改名保存在板子里，不丢配对）").font(.caption2).foregroundColor(.secondary)
+            }
             HStack {
                 SystemBroadcastPickerBox().frame(width: 42, height: 42)
                 Text("点蓝钮开屏幕抓屏（纯单A模式不用开）").font(.caption2)
