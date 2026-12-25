@@ -33,8 +33,6 @@
  */
 
 #include <Arduino.h>
-#include "nvs.h"
-#include "nvs_flash.h"
 #include <NimBLEDevice.h>
 #include <NimBLEServer.h>
 #include <NimBLEService.h>
@@ -44,6 +42,10 @@
 
 #define DEVICE_NAME   "ESP32-Mouse"
 static String g_deviceName = String(DEVICE_NAME);
+#define NAME_RTC_MAGIC 0x4E414D31UL
+RTC_DATA_ATTR static uint32_t g_nameRtcMagic = 0;
+RTC_DATA_ATTR static char g_rtcName[24] = {0};
+RTC_DATA_ATTR static uint8_t g_rtcRandBoot = 0;
 static bool g_randBootFlag = false;
 #define BOOT_PIN      9
 
@@ -332,18 +334,6 @@ void tapRelativeImmediate() {
   sendRelReport(0x00, 0, 0, 0);
 }
 
-// 在 NVS 中寻找一个已存在的可写命名空间（优先专用命名空间，若 NVS 已满无法新建则复用已存在命名空间）
-static bool nvsOpenNameNs(nvs_handle_t& outHandle) {
-  // 先尝试专用命名空间
-  if (nvs_open("btname", NVS_READWRITE, &outHandle) == ESP_OK) return true;
-  // NVS 满无法新建命名空间时，复用已存在的命名空间（不新建命名空间条目，只需几个空闲槽位）
-  const char* cands[] = {"phy", "nimble", "ble_store", "nvs.net80211", "bt_cfg", "cal_data"};
-  for (int i = 0; i < 6; i++) {
-    if (nvs_open(cands[i], NVS_READWRITE, &outHandle) == ESP_OK) return true;
-  }
-  return false;
-}
-
 String makeRandomMouseName() {
   const char* chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   size_t n = strlen(chars);
@@ -354,7 +344,7 @@ String makeRandomMouseName() {
   return out;
 }
 
-bool applyDeviceName(const String& rawName, bool persist, bool reply) {
+bool applyDeviceName(const String& rawName, bool reply) {
   String clean = rawName;
   clean.trim();
   String filtered = "";
@@ -384,18 +374,10 @@ bool applyDeviceName(const String& rawName, bool persist, bool reply) {
   }
 
   g_deviceName = clean;
-  if (persist) {
-    nvs_handle_t h;
-    if (nvsOpenNameNs(h)) {
-      esp_err_t r1 = nvs_set_str(h, "my_bt_nm", g_deviceName.c_str());
-      esp_err_t r2 = nvs_set_u8(h, "my_rb", g_randBootFlag ? 1 : 0);
-      esp_err_t r3 = nvs_commit(h);
-      nvs_close(h);
-      Serial.printf("[BT] NVS name save result: %d %d %d\n", (int)r1, (int)r2, (int)r3);
-    } else {
-      Serial.println("[BT] NVS name save: no namespace available");
-    }
-  }
+  // 记录到 RTC 内存（软重启保留；长期持久化由 iPhone App UserDefaults 在重连时下发）
+  strncpy(g_rtcName, g_deviceName.c_str(), sizeof(g_rtcName) - 1);
+  g_rtcName[sizeof(g_rtcName) - 1] = '\0';
+  g_nameRtcMagic = NAME_RTC_MAGIC;
 
   if (reply) notifyText("OK NAME " + g_deviceName);
 
@@ -417,11 +399,11 @@ void handleCommand(String rawLine) {
   if (rawLine.length() == 0) return;
 
   if (rawLine.length() > 5 && rawLine.substring(0, 5).equalsIgnoreCase("NAME ")) {
-    applyDeviceName(rawLine.substring(5), true, true);
+    applyDeviceName(rawLine.substring(5), true);
     return;
   }
   if (rawLine.equalsIgnoreCase("RANDNAME")) {
-    applyDeviceName(makeRandomMouseName(), true, true);
+    applyDeviceName(makeRandomMouseName(), true);
     return;
   }
   if (rawLine.length() >= 8 && rawLine.substring(0, 8).equalsIgnoreCase("RANDBOOT")) {
@@ -429,19 +411,21 @@ void handleCommand(String rawLine) {
     arg.trim();
     bool on = (arg == "1" || arg.equalsIgnoreCase("ON") || arg.equalsIgnoreCase("true"));
     g_randBootFlag = on;
-    nvs_handle_t h;
-    if (nvsOpenNameNs(h)) {
-      nvs_set_u8(h, "my_rb", on ? 1 : 0);
-      nvs_set_str(h, "my_bt_nm", g_deviceName.c_str());
-      nvs_commit(h);
-      nvs_close(h);
-    }
+    g_rtcRandBoot = on ? 1 : 0;
+    g_nameRtcMagic = NAME_RTC_MAGIC;
     notifyText(String("OK RANDBOOT ") + (on ? "1" : "0"));
     return;
   }
   if (rawLine.equalsIgnoreCase("GETNAME")) {
     notifyText("OK NAME " + g_deviceName);
     notifyText(String("OK RANDBOOT ") + (g_randBootFlag ? "1" : "0"));
+    return;
+  }
+  if (rawLine.equalsIgnoreCase("RESTART")) {
+    notifyText("OK RESTART rebooting");
+    Serial.flush();
+    delay(200);
+    esp_restart();
     return;
   }
 
@@ -910,24 +894,15 @@ void setup() {
 
   Serial.println("=== ESP32-C3 HID Clicker v2.4 启动（支持随机蓝牙名） ===");
 
-  {
-    String savedName = "";
-    bool randBoot = false;
-    nvs_handle_t h;
-    if (nvsOpenNameNs(h)) {
-      uint8_t rb = 0;
-      if (nvs_get_u8(h, "my_rb", &rb) == ESP_OK) randBoot = (rb != 0);
-      char buf[24] = {0};
-      size_t sz = sizeof(buf);
-      if (nvs_get_str(h, "my_bt_nm", buf, &sz) == ESP_OK) savedName = String(buf);
-      nvs_close(h);
-    }
-    g_randBootFlag = randBoot;
-    Serial.printf("[BT] NVS name load: name=%s randBoot=%d\n", savedName.c_str(), randBoot ? 1 : 0);
-    if (randBoot) {
+  if (g_nameRtcMagic == NAME_RTC_MAGIC) {
+    g_randBootFlag = (g_rtcRandBoot != 0);
+    String rn = String(g_rtcName);
+    if (g_randBootFlag) {
       g_deviceName = makeRandomMouseName();
-    } else if (savedName.length() > 0 && savedName.length() <= 18) {
-      g_deviceName = savedName;
+      strncpy(g_rtcName, g_deviceName.c_str(), sizeof(g_rtcName) - 1);
+      g_rtcName[sizeof(g_rtcName) - 1] = '\0';
+    } else if (rn.length() > 0 && rn.length() <= 18) {
+      g_deviceName = rn;
     }
   }
 

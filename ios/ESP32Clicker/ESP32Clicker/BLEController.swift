@@ -39,7 +39,7 @@ final class BLEController: NSObject, ObservableObject {
     @Published var lastSentCommand = "尚未发送"
     @Published var pairingErrorHint = false
     @Published var lastKnownBoardName: String = UserDefaults.standard.string(forKey: "preferredMouseBLEName") ?? "ESP32-Mouse"
-    @Published var randomNameOnBoot = false
+    @Published var randomNameOnBoot = UserDefaults.standard.bool(forKey: "mouseRandNameOnBoot")
     @Published var discoveredDevices: [DiscoveredDevice] = []
     @Published var logs: [LogItem] = []
 
@@ -200,26 +200,36 @@ final class BLEController: NSObject, ObservableObject {
             appendLog("改名失败：请先连接鼠标控制通道")
             return
         }
+        UserDefaults.standard.set(t, forKey: "preferredMouseBLEName")
+        lastKnownBoardName = t
         send("NAME " + t)
-        appendLog("已发送改名指令：NAME " + t)
+        appendLog("已发送改名指令并保存到手机：NAME " + t)
     }
 
-    // 在 App 端生成随机名字并发给板子保存（生成 Mouse-XXXX 风格，便于在蓝牙列表里认出是自己的鼠标）
-    func randomizeBoardName() -> String {
+    private func makeRandomBoardNameString() -> String {
         let chars = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
         let suffix = String((0..<4).map { _ in chars[Int.random(in: 0..<chars.count)] })
-        let nm = "Mouse-" + suffix
+        return "Mouse-" + suffix
+    }
+
+    // 生成随机名字，保存在手机本地并立即发给板子生效（断线重连/板子重启后也会自动同步）
+    func randomizeBoardName() -> String {
+        let nm = makeRandomBoardNameString()
         renameBoard(to: nm)
         return nm
     }
 
     func setRandomNameOnBoot(_ enabled: Bool) {
         randomNameOnBoot = enabled
-        guard isChannelReady else {
-            appendLog("请先连接鼠标再设置开机随机名字")
-            return
-        }
+        UserDefaults.standard.set(enabled, forKey: "mouseRandNameOnBoot")
+        guard isChannelReady else { return }
         send("RANDBOOT \(enabled ? 1 : 0)")
+        if enabled {
+            // 开启时立即给板子换一个随机名
+            let nm = makeRandomBoardNameString()
+            UserDefaults.standard.set(nm, forKey: "preferredMouseBLEName")
+            send("NAME " + nm)
+        }
     }
 
     func queryBoardName() {
@@ -677,7 +687,19 @@ extension BLEController: CBPeripheralDelegate {
             statusText = "已连接控制通道，可以发送指令"
             appendLog("NUS 控制通道就绪！")
             send("PING")
-            send("GETNAME")
+            // 蓝牙名字持久化以 iPhone 本地 UserDefaults 为准：每次连上自动把保存的名字/新随机名推给板子
+            let randOn = UserDefaults.standard.bool(forKey: "mouseRandNameOnBoot")
+            let savedPref = UserDefaults.standard.string(forKey: "preferredMouseBLEName") ?? ""
+            if randOn {
+                let nm = makeRandomBoardNameString()
+                send("NAME " + nm)
+                send("RANDBOOT 1")
+            } else if !savedPref.isEmpty {
+                send("NAME " + savedPref)
+                send("RANDBOOT 0")
+            } else {
+                send("GETNAME")
+            }
             // 连接就绪后自动对时一次，确保定时点击随时可用
             syncClockWithDevice()
         } else {

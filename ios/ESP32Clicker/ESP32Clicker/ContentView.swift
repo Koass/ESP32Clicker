@@ -417,7 +417,7 @@ struct HomeMergedView: View {
                     Toggle("每次开机随机蓝牙名", isOn: Binding(get: { ble.randomNameOnBoot }, set: { ble.setRandomNameOnBoot($0) })).font(.caption2)
                     Button("读取") { ble.queryBoardName() }.font(.caption2)
                 }
-                Text("当前板子名：" + ble.lastKnownBoardName + "（改名保存在板子里，不丢配对）").font(.caption2).foregroundColor(.secondary)
+                Text("当前板子名：" + ble.lastKnownBoardName + "（名字存在手机自动同步，不影响配对）").font(.caption2).foregroundColor(.secondary)
             }
             HStack {
                 SystemBroadcastPickerBox().frame(width: 42, height: 42)
