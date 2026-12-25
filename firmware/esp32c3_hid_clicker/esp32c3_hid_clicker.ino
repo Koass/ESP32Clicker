@@ -33,9 +33,8 @@
  */
 
 #include <Arduino.h>
-#include <Preferences.h>
-#include "esp_partition.h"
-#include "esp_flash.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 #include <NimBLEDevice.h>
 #include <NimBLEServer.h>
 #include <NimBLEService.h>
@@ -46,10 +45,6 @@
 #define DEVICE_NAME   "ESP32-Mouse"
 static String g_deviceName = String(DEVICE_NAME);
 static bool g_randBootFlag = false;
-#define NAME_CFG_MAGIC 0x4D4E3234UL
-RTC_DATA_ATTR static uint32_t g_nameCfgMagic = 0;
-RTC_DATA_ATTR static char g_rtcName[24] = {0};
-RTC_DATA_ATTR static uint8_t g_rtcRandBoot = 0;
 #define BOOT_PIN      9
 
 #define NUS_SERVICE_UUID "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -337,7 +332,18 @@ void tapRelativeImmediate() {
   sendRelReport(0x00, 0, 0, 0);
 }
 
-// 生成随机蓝牙名：Mouse- 加 4 位随机字母数字（不含易混淆的 O/0/I/1）
+// 在 NVS 中寻找一个已存在的可写命名空间（优先专用命名空间，若 NVS 已满无法新建则复用已存在命名空间）
+static bool nvsOpenNameNs(nvs_handle_t& outHandle) {
+  // 先尝试专用命名空间
+  if (nvs_open("btname", NVS_READWRITE, &outHandle) == ESP_OK) return true;
+  // NVS 满无法新建命名空间时，复用已存在的命名空间（不新建命名空间条目，只需几个空闲槽位）
+  const char* cands[] = {"phy", "nimble", "ble_store", "nvs.net80211", "bt_cfg", "cal_data"};
+  for (int i = 0; i < 6; i++) {
+    if (nvs_open(cands[i], NVS_READWRITE, &outHandle) == ESP_OK) return true;
+  }
+  return false;
+}
+
 String makeRandomMouseName() {
   const char* chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   size_t n = strlen(chars);
@@ -348,72 +354,6 @@ String makeRandomMouseName() {
   return out;
 }
 
-// 名字配置存到闲置的 coredump 分区首扇区（完全不占用/不碰已接近满的 NVS，断电重启也保留）
-struct NameFlashCfg {
-  uint32_t magic;
-  uint32_t crc;
-  uint8_t randBoot;
-  char name[19];
-  uint8_t reserved[6];
-};
-#define NAME_FLASH_MAGIC 0x4D4E3246UL
-
-static uint32_t nameCfgCrcBytes(const uint8_t* b, size_t startIdx, size_t totalLen) {
-  uint32_t h = 2166136261u;
-  for (size_t i = startIdx; i < totalLen; i++) {
-    h ^= b[i];
-    h *= 16777619u;
-  }
-  return h;
-}
-
-static bool readNameFlashRaw(uint8_t* out, size_t outSize) {
-  const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "spiffs");
-  if (!part || outSize < sizeof(NameFlashCfg)) { Serial.println("[NAMECFG] part null or size err"); return false; }
-  size_t off = part->size - 4096; // 使用 spiffs 末尾扇区，避开任何启动初始化
-  NameFlashCfg c;
-  memset(&c, 0, sizeof(c));
-  esp_err_t rerr = esp_flash_read(esp_flash_default_chip, &c, 0x1F0000, sizeof(c));
-  uint8_t rawbuf[8]; memset(rawbuf, 0, 8);
-  esp_flash_read(esp_flash_default_chip, rawbuf, part->address + off, 8);
-  Serial.printf("[NAMECFG] READ part=%p addr=0x%X size=0x%X off=0x%X phys=0x%X raw8=%02X%02X%02X%02X %02X%02X%02X%02X\n", part, (unsigned)part->address, (unsigned)part->size, (unsigned)off, (unsigned)(part->address + off), rawbuf[0],rawbuf[1],rawbuf[2],rawbuf[3],rawbuf[4],rawbuf[5],rawbuf[6],rawbuf[7]);
-  if (rerr != ESP_OK) { Serial.printf("[NAMECFG] read err %d\n", (int)rerr); return false; }
-  if (c.magic != NAME_FLASH_MAGIC) { Serial.printf("[NAMECFG] magic mismatch %08X size=%u\n", (unsigned)c.magic, (unsigned)sizeof(NameFlashCfg)); return false; }
-  uint32_t want = nameCfgCrcBytes(reinterpret_cast<const uint8_t*>(&c), 8, sizeof(NameFlashCfg));
-  if (c.crc != want) { Serial.printf("[NAMECFG] crc mismatch got %08X want %08X\n", (unsigned)c.crc, (unsigned)want); return false; }
-  memcpy(out, &c, sizeof(c));
-  return true;
-}
-
-static void writeNameFlashCfg(const String& name, bool randBoot) {
-  const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "spiffs");
-  if (!part) return;
-  size_t off = part->size - 4096;
-  NameFlashCfg c;
-  memset(&c, 0, sizeof(c));
-  c.magic = NAME_FLASH_MAGIC;
-  c.randBoot = randBoot ? 1 : 0;
-  strncpy(c.name, name.c_str(), sizeof(c.name) - 1);
-  c.name[sizeof(c.name) - 1] = '\0';
-  c.crc = nameCfgCrcBytes(reinterpret_cast<const uint8_t*>(&c), 8, sizeof(NameFlashCfg));
-  uint32_t physCap = 0;
-  esp_flash_get_physical_size(esp_flash_default_chip, &physCap);
-  Serial.printf("[NAMECFG] chip physCap=0x%X\n", (unsigned)physCap);
-  uint32_t testAddrs[3] = {0x1F0000, 0x280000, 0x380000};
-  for (int ti = 0; ti < 3; ti++) {
-    uint32_t ta = testAddrs[ti];
-    esp_err_t e1 = esp_flash_erase_region(esp_flash_default_chip, ta, 4096);
-    esp_err_t e2 = esp_flash_write(esp_flash_default_chip, &c, ta, sizeof(c));
-    uint8_t chk[8] = {0};
-    esp_err_t e3 = esp_flash_read(esp_flash_default_chip, chk, ta, 8);
-    Serial.printf("[NAMECFG] ADDR 0x%X e=%d/%d/%d read=%02X %02X %02X %02X\n", (unsigned)ta, (int)e1, (int)e2, (int)e3, chk[0], chk[1], chk[2], chk[3]);
-  }
-  // 若 0x1F0000 可写可用，把正式配置也写到 0x1F0000
-  esp_flash_erase_region(esp_flash_default_chip, 0x1F0000, 4096);
-  esp_flash_write(esp_flash_default_chip, &c, 0x1F0000, sizeof(c));
-}
-
-// 应用并保存蓝牙名（广播名 UTF-8 长度限制在 18 字节内，确保 31 字节广播包不溢出，且不会截断半个汉字）
 bool applyDeviceName(const String& rawName, bool persist, bool reply) {
   String clean = rawName;
   clean.trim();
@@ -444,11 +384,17 @@ bool applyDeviceName(const String& rawName, bool persist, bool reply) {
   }
 
   g_deviceName = clean;
-  strncpy(g_rtcName, g_deviceName.c_str(), sizeof(g_rtcName) - 1);
-  g_rtcName[sizeof(g_rtcName) - 1] = '\0';
-  g_nameCfgMagic = NAME_CFG_MAGIC;
   if (persist) {
-    writeNameFlashCfg(g_deviceName, g_randBootFlag);
+    nvs_handle_t h;
+    if (nvsOpenNameNs(h)) {
+      esp_err_t r1 = nvs_set_str(h, "my_bt_nm", g_deviceName.c_str());
+      esp_err_t r2 = nvs_set_u8(h, "my_rb", g_randBootFlag ? 1 : 0);
+      esp_err_t r3 = nvs_commit(h);
+      nvs_close(h);
+      Serial.printf("[BT] NVS name save result: %d %d %d\n", (int)r1, (int)r2, (int)r3);
+    } else {
+      Serial.println("[BT] NVS name save: no namespace available");
+    }
   }
 
   if (reply) notifyText("OK NAME " + g_deviceName);
@@ -470,7 +416,6 @@ void handleCommand(String rawLine) {
   rawLine.trim();
   if (rawLine.length() == 0) return;
 
-  // 保留原始大小写处理名字相关指令
   if (rawLine.length() > 5 && rawLine.substring(0, 5).equalsIgnoreCase("NAME ")) {
     applyDeviceName(rawLine.substring(5), true, true);
     return;
@@ -484,25 +429,19 @@ void handleCommand(String rawLine) {
     arg.trim();
     bool on = (arg == "1" || arg.equalsIgnoreCase("ON") || arg.equalsIgnoreCase("true"));
     g_randBootFlag = on;
-    g_rtcRandBoot = on ? 1 : 0;
-    g_nameCfgMagic = NAME_CFG_MAGIC;
-    writeNameFlashCfg(g_deviceName, g_randBootFlag);
+    nvs_handle_t h;
+    if (nvsOpenNameNs(h)) {
+      nvs_set_u8(h, "my_rb", on ? 1 : 0);
+      nvs_set_str(h, "my_bt_nm", g_deviceName.c_str());
+      nvs_commit(h);
+      nvs_close(h);
+    }
     notifyText(String("OK RANDBOOT ") + (on ? "1" : "0"));
-    return;
-  }
-  if (rawLine.equalsIgnoreCase("RESTART")) {
-    notifyText("OK RESTART rebooting");
-    Serial.flush();
-    delay(200);
-    esp_restart();
     return;
   }
   if (rawLine.equalsIgnoreCase("GETNAME")) {
     notifyText("OK NAME " + g_deviceName);
     notifyText(String("OK RANDBOOT ") + (g_randBootFlag ? "1" : "0"));
-    NameFlashCfg fc;
-    bool okf = readNameFlashRaw(reinterpret_cast<uint8_t*>(&fc), sizeof(fc));
-    notifyText(String("OK FLASHCHK ") + (okf ? "OK " : "BAD ") + (okf ? String(fc.name) : String("none")));
     return;
   }
 
@@ -974,28 +913,22 @@ void setup() {
   {
     String savedName = "";
     bool randBoot = false;
-    NameFlashCfg fc;
-    if (readNameFlashRaw(reinterpret_cast<uint8_t*>(&fc), sizeof(fc))) {
-      randBoot = (fc.randBoot != 0);
-      savedName = String(fc.name);
-    } else {
-      Preferences prefs;
-      if (prefs.begin("btname", true)) {
-        randBoot = prefs.getBool("randBoot", false);
-        savedName = prefs.getString("custom", "");
-        prefs.end();
-      }
+    nvs_handle_t h;
+    if (nvsOpenNameNs(h)) {
+      uint8_t rb = 0;
+      if (nvs_get_u8(h, "my_rb", &rb) == ESP_OK) randBoot = (rb != 0);
+      char buf[24] = {0};
+      size_t sz = sizeof(buf);
+      if (nvs_get_str(h, "my_bt_nm", buf, &sz) == ESP_OK) savedName = String(buf);
+      nvs_close(h);
     }
     g_randBootFlag = randBoot;
+    Serial.printf("[BT] NVS name load: name=%s randBoot=%d\n", savedName.c_str(), randBoot ? 1 : 0);
     if (randBoot) {
       g_deviceName = makeRandomMouseName();
     } else if (savedName.length() > 0 && savedName.length() <= 18) {
       g_deviceName = savedName;
-    } else {
-      g_deviceName = String(DEVICE_NAME);
     }
-    Serial.printf("[NAMECFG] loaded randBoot=%d name=%s\n", randBoot ? 1 : 0, g_deviceName.c_str());
-    writeNameFlashCfg(g_deviceName, g_randBootFlag);
   }
 
   NimBLEDevice::init(g_deviceName.c_str());
