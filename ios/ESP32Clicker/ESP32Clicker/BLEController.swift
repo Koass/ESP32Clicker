@@ -41,6 +41,10 @@ final class BLEController: NSObject, ObservableObject {
     @Published var discoveredDevices: [DiscoveredDevice] = []
     @Published var logs: [LogItem] = []
 
+    private func isMouseCandidateName(_ name: String) -> Bool {
+        return name == Self.targetDeviceName || name.hasPrefix("Mouse-") || name.hasPrefix("ESP32")
+    }
+
     // 时钟同步状态
     @Published var clockSynced = false
     @Published var isSyncingClock = false
@@ -95,14 +99,31 @@ final class BLEController: NSObject, ObservableObject {
         pairingErrorHint = false
         discoveredDevices.removeAll()
 
+        let alreadyConnected = centralManager.retrieveConnectedPeripherals(withServices: [hidServiceUUID])
+        for p in alreadyConnected where isMouseCandidateName(p.name ?? "") {
+            appendLog("发现系统已连接的鼠标设备：\(p.name ?? "")，自动接入控制通道")
+            connect(to: p)
+            return
+        }
+
+        if let str = UserDefaults.standard.string(forKey: savedPeripheralKey),
+           let uuid = UUID(uuidString: str) {
+            let known = centralManager.retrievePeripherals(withIdentifiers: [uuid])
+            if let first = known.first {
+                appendLog("自动回连上次已连接设备...")
+                connect(to: first)
+                return
+            }
+        }
+
         centralManager.scanForPeripherals(withServices: nil, options: [
             CBCentralManagerScanOptionAllowDuplicatesKey: false
         ])
         isScanning = true
-        statusText = "正在搜索附近蓝牙，请在列表手动点击连接"
-        appendLog("开始扫描蓝牙设备（仅搜索，不自动连接）...")
+        statusText = "正在搜索并自动连接鼠标蓝牙..."
+        appendLog("开始扫描并自动连接鼠标设备...")
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
             guard let self = self, self.isScanning else { return }
             self.stopScan()
         }
@@ -293,7 +314,7 @@ final class BLEController: NSObject, ObservableObject {
     /// 清除 ESP32 端保存的所有配对密钥并让它重启（解决 Peer removed pairing information）
     func clearPairingAndReset() {
         appendLog("正在下发 CLEARBONDS 清空 ESP32 端配对密钥，设备随后会自动重启...")
-        statusText = "已下发清除配对，设备重启后请手动重新连接..."
+        statusText = "已下发清除配对，设备重启后将自动重连..."
         pairingErrorHint = false
         send("CLEARBONDS")
     }
@@ -473,8 +494,14 @@ extension BLEController: CBCentralManagerDelegate {
         switch central.state {
         case .poweredOn:
             isBluetoothReady = true
-            statusText = "蓝牙就绪，请手动搜索并点击设备连接"
-            appendLog("蓝牙已开启（手动连接模式）")
+            statusText = "蓝牙就绪，自动连接鼠标中..."
+            appendLog("蓝牙已开启")
+            let hidConnected = central.retrieveConnectedPeripherals(withServices: [hidServiceUUID])
+            for p in hidConnected where isMouseCandidateName(p.name ?? "") {
+                appendLog("发现已连接的鼠标设备，自动接入控制通道")
+                connect(to: p)
+                break
+            }
         case .unauthorized:
             isBluetoothReady = false
             statusText = "无蓝牙权限：请到 设置 -> 隐私与安全性 -> 蓝牙 中允许本 App"
@@ -513,6 +540,13 @@ extension BLEController: CBCentralManagerDelegate {
             if lhs.isTargetName != rhs.isTargetName { return lhs.isTargetName }
             return lhs.rssi > rhs.rssi
         }
+
+        // 自动连接信号最好的鼠标候选设备
+        if isMouseName && connectedPeripheral == nil && !manualDisconnect {
+            if let best = discoveredDevices.filter({ $0.isTargetName }).max(by: { $0.rssi < $1.rssi }) {
+                connect(to: best.peripheral)
+            }
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
@@ -545,8 +579,13 @@ extension BLEController: CBCentralManagerDelegate {
         clearPeripheralState()
         isScanning = false
 
-        manualDisconnect = true
-        statusText = "连接已断开，请手动重新连接"
+        if !manualDisconnect {
+            statusText = "连接断开，正在自动重连..."
+            central.connect(peripheral, options: nil)
+            autoReconnectPeripheral = peripheral
+        } else {
+            statusText = "已断开连接"
+        }
     }
 }
 

@@ -41,7 +41,8 @@
 #include <NimBLEHIDDevice.h>
 
 #define DEVICE_NAME   "ESP32-Mouse"
-static String g_deviceName = String(DEVICE_NAME);
+// 刷固件时由刷机脚本替换的固定长度随机名槽（10 个字符 + 结尾 NUL），不依赖 NVS，重启保持不变
+static char g_bakedBleName[12] = "Mouse-S101";
 #define BOOT_PIN      9
 
 #define NUS_SERVICE_UUID "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -787,26 +788,20 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
   }
 };
 
-// 板子上电自动生成随机蓝牙名：Mouse- 加 4 位随机字母数字（不含易混淆的 O/0/I/1）
-String makeRandomMouseName() {
-  const char* chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  size_t n = strlen(chars);
-  String out = "Mouse-";
-  for (int i = 0; i < 4; i++) {
-    out += chars[esp_random() % n];
-  }
-  return out;
-}
-
 void setup() {
   Serial.begin(115200);
   delay(200);
   pinMode(BOOT_PIN, INPUT_PULLUP);
 
-  Serial.println("=== ESP32-C3 HID Clicker v2.5 启动（固件自动随机蓝牙名） ===");
+  Serial.println("=== ESP32-C3 HID Clicker v2.6 启动（刷固件时随机名，重启不变） ===");
 
-  g_deviceName = makeRandomMouseName();
-  NimBLEDevice::init(g_deviceName.c_str());
+  // 若镜像已被刷机脚本写入随机名则用随机名，否则回退默认名
+  String baked = String(g_bakedBleName);
+  if (baked.length() > 0) {
+    NimBLEDevice::init(g_bakedBleName);
+  } else {
+    NimBLEDevice::init(DEVICE_NAME);
+  }
   NimBLEDevice::setSecurityAuth(true, false, true);
 
   NimBLEServer* pServer = NimBLEDevice::createServer();
@@ -832,10 +827,10 @@ void setup() {
   auto pAdv = NimBLEDevice::getAdvertising();
   pAdv->addServiceUUID(hid->getHidService()->getUUID());
   pAdv->setAppearance(HID_MOUSE);
-  pAdv->setName(g_deviceName.c_str());
+  pAdv->setName(g_bakedBleName);
   pAdv->start();
 
-  Serial.println("广播已开启：板端随机蓝牙名 " + g_deviceName);
+  Serial.println("广播已开启：固定蓝牙名 " + String(g_bakedBleName));
   Serial.println("新功能指令：ABSEQ / ATABSEQ / DUAL / ATDUAL / TAPAT / TIME / NOW / AT / CLEARBONDS");
 }
 

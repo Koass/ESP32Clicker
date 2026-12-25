@@ -191,7 +191,7 @@ struct HomeMergedView: View {
         collectWords()
         guard ble.isChannelReady else {
             ble.startScanning()
-            hub.manualSyncResult = "请先在上方列表手动点击设备连接鼠标蓝牙"
+            hub.manualSyncResult = "正在自动连接鼠标蓝牙，稍候再试（也可点上方「自动连接」）"
             return
         }
         let localNowMs = Date().timeIntervalSince1970 * 1000.0
@@ -390,44 +390,15 @@ struct HomeMergedView: View {
 
     @ViewBuilder
     private var sectionPrepare: some View {
-        Section(header: Text("2. 连接与抓屏准备（手动连接蓝牙）")) {
+        Section(header: Text("2. 连接与抓屏准备（自动连接）")) {
             HStack(spacing: 8) {
                 Circle().fill(ble.isChannelReady ? Color.green : Color.orange).frame(width: 9, height: 9)
-                Text(ble.isChannelReady ? ("已连接：" + ble.connectedDeviceName) : "鼠标未连接").font(.subheadline).lineLimit(1)
+                Text(ble.isChannelReady ? ("已连接：" + ble.connectedDeviceName) : "自动连接鼠标中…").font(.subheadline).lineLimit(1)
                 Spacer()
-                Button(ble.isChannelReady ? "断开" : (ble.isScanning ? "停止搜索" : "搜索蓝牙")) {
-                    if ble.isChannelReady {
-                        ble.disconnect()
-                    } else if ble.isScanning {
-                        ble.stopScan()
-                    } else {
-                        ble.startScanning()
-                    }
+                Button(ble.isChannelReady ? "断开" : "自动连接") {
+                    if ble.isChannelReady { ble.disconnect() } else { ble.startScanning() }
                 }.font(.caption).buttonStyle(.borderedProminent)
             }.disabled(!ble.isBluetoothReady)
-
-            if !ble.isChannelReady {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(ble.discoveredDevices.isEmpty ? (ble.isScanning ? "正在搜索附近鼠标蓝牙，搜到后请在下方手动点击…" : "蓝牙不会自动连接：点「搜索蓝牙」后在下方手动选择设备") : "点击下方设备手动连接（信号越强越靠上）：")
-                        .font(.caption2).foregroundColor(.secondary)
-                    Group {
-                        ForEach(Array(ble.discoveredDevices.prefix(8))) { dev in
-                            Button(action: { ble.connect(to: dev.peripheral) }) {
-                                HStack(spacing: 6) {
-                                    Text(dev.name).font(.callout).foregroundColor(.primary).lineLimit(1)
-                                    if dev.isTargetName {
-                                        Text("鼠标").font(.caption2).foregroundColor(.blue)
-                                    }
-                                    Spacer()
-                                    Text("\(dev.rssi)dBm").font(.caption2).foregroundColor(.secondary)
-                                    Image(systemName: "link").font(.caption2).foregroundColor(.blue)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
             HStack {
                 SystemBroadcastPickerBox().frame(width: 42, height: 42)
                 Text("点蓝钮开屏幕抓屏（纯单A模式不用开）").font(.caption2)
@@ -606,7 +577,7 @@ struct DeviceLogView: View {
                             Button("重置蓝牙配对") { ble.clearPairingAndReset() }.font(.caption)
                         }
                     } else {
-                        Button(ble.isScanning ? "停止扫描" : "搜索附近鼠标蓝牙（手动连接）") {
+                        Button(ble.isScanning ? "停止扫描" : "扫描并自动连接鼠标蓝牙") {
                             if ble.isScanning { ble.stopScan() } else { ble.startScanning() }
                         }.disabled(!ble.isBluetoothReady)
                     }
