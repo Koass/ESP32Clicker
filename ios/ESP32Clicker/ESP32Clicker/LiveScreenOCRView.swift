@@ -45,6 +45,15 @@ final class LiveOCRSyncHub: ObservableObject {
     @Published var paramSavedNote: String = ""
     @Published var textSavedNote: String = ""
     @Published var keepAliveEnabled: Bool = true
+    // 猫眼网络时间校对状态与偏移量（offset = 猫眼服务器时间 - 本机系统时间，单位 ms）
+    @Published var timeCalibStatus: String = "未校对：当前使用本机系统时间"
+    @Published var isTimeCalibrated: Bool = false
+    @Published var timeCalibOffsetMs: Double = 0
+    @Published var timeCalibRunning: Bool = false
+    private var timeCalibSamples: [(offset: Double, rtt: Double)] = []
+    private var anchorLocalMonoMs: Double = 0
+    private var anchorCalibEpochMs: Double = 0
+    private let timeCalibOffsetKey = "maoyanTimeCalibOffsetMsV1"
     private var audioPlayer: AVAudioPlayer?
     private var cmdServer: LoopbackCommandServer?
     private weak var bleRef: BLEController?
@@ -77,13 +86,18 @@ final class LiveOCRSyncHub: ObservableObject {
         } else {
             // 首次使用按用户指定默认参数初始化
             config.preAX = 85; config.preAY = 92
-            config.preAIntervalMs = 120; config.preACount = 5
+            config.preAIntervalMs = 120; config.preACount = 35
             config.triggerX = 50; config.triggerY = 62
             config.actionX = 85; config.actionY = 92
             config.globalClickGapSec = 0; config.intervalSec = 0.5
             config.clickIntervalMs = 200; config.clickTimes = 2
             config.cooldownSec = 0
             config.tapTriggerOnRefresh = true
+        }
+        // 一次性把旧默认 5 次迁移到新默认 35 次（用户若改过其他次数则保留）
+        if !UserDefaults.standard.bool(forKey: "preACountDefault35MigratedV1") {
+            if config.preACount == 5 { config.preACount = 35 }
+            UserDefaults.standard.set(true, forKey: "preACountDefault35MigratedV1")
         }
         config.cooldownSec = 0 // 同词冷却始终 0（同词不冷却）
         config.preAEnabled = true
@@ -107,6 +121,18 @@ final class LiveOCRSyncHub: ObservableObject {
             savedParamPresets = parr
         }
         keepAliveEnabled = UserDefaults.standard.object(forKey: "liveOCRKeepAliveEnabled") as? Bool ?? true
+
+        // 恢复上次猫眼校准的偏移量（沿用校准后的时间基准）
+        if let savedOff = UserDefaults.standard.object(forKey: timeCalibOffsetKey) as? NSNumber {
+            let off = savedOff.doubleValue
+            anchorLocalMonoMs = ProcessInfo.processInfo.systemUptime * 1000.0
+            anchorCalibEpochMs = Date().timeIntervalSince1970 * 1000.0 + off
+            timeCalibOffsetMs = off
+            isTimeCalibrated = true
+            let absOff = Int(abs(off).rounded())
+            let dirStr = off > 0 ? "慢" : (off < 0 ? "快" : "持平")
+            timeCalibStatus = "已载入上次猫眼校准（本机比猫眼" + dirStr + "\(absOff)ms），开抢前建议再校对一次"
+        }
 
         timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             self?.tick()
@@ -397,24 +423,135 @@ final class LiveOCRSyncHub: ObservableObject {
 
     func schedulePureSingleA(fireEpochMs: Double, x: Double, y: Double, intervalMs: Int, times: Int) {
         pureATimer?.invalidate()
-        let nowMs = Date().timeIntervalSince1970 * 1000.0
-        if fireEpochMs <= nowMs + 150 {
+        // fireEpochMs 为「猫眼校准后时间轴」上的目标 Unix 毫秒，用校准后当前时间换算剩余延迟
+        let delaySec = max(0.05, (fireEpochMs - calibratedNowEpochMs()) / 1000.0)
+        let fireDate = Date(timeIntervalSince1970: fireEpochMs / 1000.0)
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        if delaySec <= 0.2 {
+            manualSyncResult = "已到点，立即开始纯单A"
             startPureSingleA(x: x, y: y, intervalMs: intervalMs, times: times)
             return
         }
         config.autoClick = false
         pushNow()
-        let fireDate = Date(timeIntervalSince1970: fireEpochMs / 1000.0)
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss.SSS"
-        manualSyncResult = "纯单A定时已设好：将于 " + f.string(from: fireDate) + " 开始"
-        let t = Timer(fire: fireDate, interval: 0, repeats: false) { [weak self] _ in
+        manualSyncResult = "纯单A定时已设好（按校准后时间）：将于 " + f.string(from: fireDate) + " 开始"
+        let t = Timer(timeInterval: delaySec, repeats: false) { [weak self] _ in
             guard let self = self else { return }
             self.pureATimer = nil
             self.startPureSingleA(x: x, y: y, intervalMs: intervalMs, times: times)
         }
         RunLoop.main.add(t, forMode: .common)
         pureATimer = t
+    }
+
+    // MARK: - 猫眼网络时间校对
+
+    /// 当前校准后的 Unix 时间戳（毫秒）；未校对时返回本机时间。使用单调时钟锚点防止系统改时间导致跳变。
+    func calibratedNowEpochMs() -> Double {
+        if isTimeCalibrated {
+            return anchorCalibEpochMs + (ProcessInfo.processInfo.systemUptime * 1000.0 - anchorLocalMonoMs)
+        }
+        return Date().timeIntervalSince1970 * 1000.0
+    }
+
+    func calibratedDate() -> Date {
+        Date(timeIntervalSince1970: calibratedNowEpochMs() / 1000.0)
+    }
+
+    /// 连接猫眼官方演出服务器取毫秒 serverTime，采样 6 次并按最低往返延迟样本消除网络延迟偏差
+    func calibrateWithMaoyan() {
+        guard !timeCalibRunning else { return }
+        timeCalibRunning = true
+        timeCalibStatus = "正在连接猫眼时间校准服务器（采样 6 次，约 2 秒）..."
+        timeCalibSamples = []
+        fetchOneMaoyanSample(index: 0, total: 6)
+    }
+
+    private func fetchOneMaoyanSample(index: Int, total: Int) {
+        guard index < total else {
+            finishMaoyanCalibration()
+            return
+        }
+        let bases = [
+            "https://yanchu.maoyan.com/myshow/ajax/performances/rob/main",
+            "https://yanchu.maoyan.com/myshow/ajax/performances/calendar/0"
+        ]
+        let baseUrl = bases[index % bases.count]
+        let cacheBust = String(Int(Date().timeIntervalSince1970 * 1000.0)) + String(index)
+        guard let url = URL(string: baseUrl + "?_cal=" + cacheBust) else {
+            fetchOneMaoyanSample(index: index + 1, total: total)
+            return
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 4.0
+        cfg.timeoutIntervalForResource = 5.0
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpShouldSetCookies = false
+        cfg.urlCache = nil
+        let session = URLSession(configuration: cfg)
+        var req = URLRequest(url: url)
+        req.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        req.setValue("https://show.maoyan.com/", forHTTPHeaderField: "Referer")
+
+        let m0 = ProcessInfo.processInfo.systemUptime * 1000.0
+        let task = session.dataTask(with: req) { [weak self] data, _, error in
+            let m1 = ProcessInfo.processInfo.systemUptime * 1000.0
+            let localEndMs = Date().timeIntervalSince1970 * 1000.0
+            session.finishTasksAndInvalidate()
+            var parsedOffset: Double? = nil
+            var rttVal: Double = 0
+            if error == nil, let d = data,
+               let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+               let attr = obj["attrMaps"] as? [String: Any],
+               let stNum = attr["serverTime"] as? NSNumber {
+                rttVal = max(1.0, m1 - m0)
+                // serverTime 为服务端生成响应时刻；加上回程延迟估计 rtt/2 得到精确的本机钟偏移
+                parsedOffset = stNum.doubleValue - localEndMs + rttVal / 2.0
+            }
+            let offCopy = parsedOffset
+            let rttCopy = rttVal
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let off = offCopy {
+                    self.timeCalibSamples.append((offset: off, rtt: rttCopy))
+                }
+                self.fetchOneMaoyanSample(index: index + 1, total: total)
+            }
+        }
+        task.resume()
+    }
+
+    private func finishMaoyanCalibration() {
+        timeCalibRunning = false
+        guard !timeCalibSamples.isEmpty else {
+            timeCalibStatus = "校对失败：无法连接猫眼时间校准服务器，请检查网络后重试（本次未改动时间）"
+            return
+        }
+        let sorted = timeCalibSamples.sorted { $0.rtt < $1.rtt }
+        let take = min(3, max(1, sorted.count / 2))
+        let best = Array(sorted.prefix(take))
+        let avgOffset = best.map { $0.offset }.reduce(0, +) / Double(best.count)
+        let avgRtt = best.map { $0.rtt }.reduce(0, +) / Double(best.count)
+
+        anchorLocalMonoMs = ProcessInfo.processInfo.systemUptime * 1000.0
+        anchorCalibEpochMs = Date().timeIntervalSince1970 * 1000.0 + avgOffset
+        timeCalibOffsetMs = avgOffset
+        isTimeCalibrated = true
+        UserDefaults.standard.set(avgOffset, forKey: timeCalibOffsetKey)
+
+        let offRounded = Int(avgOffset.rounded())
+        let absOff = abs(offRounded)
+        let diffText: String
+        if offRounded > 0 {
+            diffText = "本机比猫眼慢 \(absOff) ms（已加回 \(absOff) ms）"
+        } else if offRounded < 0 {
+            diffText = "本机比猫眼快 \(absOff) ms（已减回 \(absOff) ms）"
+        } else {
+            diffText = "本机与猫眼偏差 0 ms"
+        }
+        timeCalibStatus = "校对成功！时间偏差：\(diffText)，往返延迟约 \(Int(avgRtt.rounded()))ms。现在起全部按猫眼校准时间计时"
     }
 
     // 保存文字：只保存触发词与目标词文字组合，绝不改点击参数存档

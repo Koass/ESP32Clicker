@@ -103,7 +103,7 @@ struct LiveOCRConfig: Codable {
     var effectivePreAX: Double { min(100.0, max(0.0, preAX ?? 85.0)) }
     var effectivePreAY: Double { min(100.0, max(0.0, preAY ?? 92.0)) }
     var effectivePreAIntervalMs: Int { max(30, min(10000, preAIntervalMs ?? 120)) }
-    var effectivePreACount: Int { max(1, min(500, preACount ?? 5)) }
+    var effectivePreACount: Int { max(1, min(500, preACount ?? 35)) }
 
     var effectiveBlockKeywordsText: String {
         blockKeywordsText ?? "" // 默认不排除词，避免“支付”挡住“立即支付”

@@ -37,7 +37,7 @@ struct HomeMergedView: View {
     @State private var axText: String = "85"
     @State private var ayText: String = "92"
     @State private var aIvText: String = "120"
-    @State private var preCountText: String = "5"
+    @State private var preCountText: String = "35"
     @State private var trigXText: String = "50"
     @State private var trigYText: String = "62"
     @State private var actXText: String = "85"
@@ -61,7 +61,7 @@ struct HomeMergedView: View {
         comps.hour = h; comps.minute = m; comps.second = s
         guard let base = Calendar.current.date(from: comps) else { return nil }
         var ts = base.timeIntervalSince1970 + Double(msOff) / 1000.0
-        let nowTs = Date().timeIntervalSince1970
+        let nowTs = hub.calibratedNowEpochMs() / 1000.0
         if ts <= nowTs - 0.05 {
             if ifPassedTomorrow { ts += 86400 } else { return nil }
         }
@@ -82,7 +82,7 @@ struct HomeMergedView: View {
     }
 
     private func nextTopOfHour() -> Date {
-        let now = Date()
+        let now = hub.calibratedDate()
         if let d = Calendar.current.nextDate(after: now, matching: DateComponents(minute: 0, second: 0), matchingPolicy: .nextTime) {
             return d
         }
@@ -113,7 +113,7 @@ struct HomeMergedView: View {
         hub.config.preAX = doubleFrom(axText, fallback: 85, minV: 0, maxV: 100)
         hub.config.preAY = doubleFrom(ayText, fallback: 92, minV: 0, maxV: 100)
         hub.config.preAIntervalMs = intFrom(aIvText, fallback: 120, minV: 30, maxV: 10000)
-        hub.config.preACount = intFrom(preCountText, fallback: 5, minV: 0, maxV: 100000)
+        hub.config.preACount = intFrom(preCountText, fallback: 35, minV: 0, maxV: 100000)
         hub.config.triggerX = doubleFrom(trigXText, fallback: 50, minV: 0, maxV: 100)
         hub.config.triggerY = doubleFrom(trigYText, fallback: 62, minV: 0, maxV: 100)
         hub.config.actionX = doubleFrom(actXText, fallback: 85, minV: 0, maxV: 100)
@@ -145,7 +145,7 @@ struct HomeMergedView: View {
 
     private func applyDefaultParams() {
         let def = ClickParamsOnly(
-            preAX: 85, preAY: 92, preAIntervalMs: 120, preACount: 5,
+            preAX: 85, preAY: 92, preAIntervalMs: 120, preACount: 35,
             triggerX: 50, triggerY: 62, actionX: 85, actionY: 92,
             globalClickGapSec: 0, intervalSec: 0.5,
             clickIntervalMs: 200, clickTimes: 2, tapTrigger: true
@@ -194,7 +194,7 @@ struct HomeMergedView: View {
             hub.manualSyncResult = "请先连接鼠标蓝牙通道再开始"
             return
         }
-        let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+        let localNowMs = Date().timeIntervalSince1970 * 1000.0
         let targetMsVal: Int64
         if timed {
             guard let t = computeActualFireMs() else {
@@ -203,12 +203,15 @@ struct HomeMergedView: View {
             }
             targetMsVal = t
         } else {
-            targetMsVal = nowMs
+            targetMsVal = Int64(hub.calibratedNowEpochMs().rounded())
         }
+        // 扩展端用本机时钟倒计时：将「校准后目标时刻 - 校准后当前时刻」的剩余时长换算到本机时钟
+        let remainDelayMs = max(0.0, Double(targetMsVal) - hub.calibratedNowEpochMs())
+        let armLocalTargetMs = timed ? Int64((localNowMs + remainDelayMs).rounded()) : Int64(localNowMs.rounded())
         hub.setKeepAlive(true)
 
         if execMode == 1 {
-            let cnt = intFrom(preCountText, fallback: 0, minV: 0, maxV: 100000)
+            let cnt = intFrom(preCountText, fallback: 35, minV: 0, maxV: 100000)
             let iv = intFrom(aIvText, fallback: 120, minV: 30, maxV: 10000)
             let x = doubleFrom(axText, fallback: 85, minV: 0, maxV: 100)
             let y = doubleFrom(ayText, fallback: 92, minV: 0, maxV: 100)
@@ -222,14 +225,14 @@ struct HomeMergedView: View {
         } else if execMode == 0 {
             ble.stopAutoClick()
             hub.config.preAEnabled = true
-            hub.config.preACount = max(1, intFrom(preCountText, fallback: 5, minV: 0, maxV: 100000))
-            hub.armLiveNow(mode: timed ? 2 : 0, delaySec: 0, targetActualMs: targetMsVal, burstCmd: nil, burstEnabled: true)
+            hub.config.preACount = max(1, intFrom(preCountText, fallback: 35, minV: 0, maxV: 100000))
+            hub.armLiveNow(mode: timed ? 2 : 0, delaySec: 0, targetActualMs: armLocalTargetMs, burstCmd: nil, burstEnabled: true)
             hub.config.preAEnabled = true
             hub.pushNow()
         } else {
             ble.stopAutoClick()
             hub.config.preAEnabled = false
-            hub.armLiveNow(mode: timed ? 2 : 0, delaySec: 0, targetActualMs: targetMsVal, burstCmd: nil, burstEnabled: false)
+            hub.armLiveNow(mode: timed ? 2 : 0, delaySec: 0, targetActualMs: armLocalTargetMs, burstCmd: nil, burstEnabled: false)
             hub.config.preAEnabled = false
             hub.pushNow()
         }
@@ -237,7 +240,7 @@ struct HomeMergedView: View {
 
     private func triggerCountdown(seconds: Double?) {
         if let s = seconds {
-            setTargetDate(Date().addingTimeInterval(s))
+            setTargetDate(hub.calibratedDate().addingTimeInterval(s))
         } else {
             setTargetDate(nextTopOfHour())
         }
@@ -288,7 +291,7 @@ struct HomeMergedView: View {
             axText = fmtNum(hub.config.effectivePreAX)
             ayText = fmtNum(hub.config.effectivePreAY)
             aIvText = String(hub.config.effectivePreAIntervalMs)
-            preCountText = String(hub.config.preACount ?? 5)
+            preCountText = String(hub.config.preACount ?? 35)
             trigXText = fmtNum(hub.config.effectiveTriggerX)
             trigYText = fmtNum(hub.config.effectiveTriggerY)
             actXText = fmtNum(hub.config.effectiveActionX)
@@ -302,13 +305,24 @@ struct HomeMergedView: View {
 
     @ViewBuilder
     private var sectionTime: some View {
-        Section(header: Text("1. 定时开始与模式（最上方）")) {
-            TimelineView(.periodic(from: Date(), by: 0.05)) { ctx in
+        Section(header: Text("1. 定时开始与时间校对（最上方）")) {
+            TimelineView(.periodic(from: Date(), by: 0.05)) { _ in
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("现在：" + Self.fmt(ctx.date))
-                        .font(.system(size: 17, weight: .semibold, design: .monospaced))
-                    Text(self.countdownLabel(at: ctx.date)).font(.system(size: 12, design: .monospaced)).foregroundColor(.blue)
+                    Text((self.hub.isTimeCalibrated ? "现在（猫眼校准）：" : "现在（本机时间）：") + Self.fmt(self.hub.calibratedDate()))
+                        .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                    Text(self.countdownLabel()).font(.system(size: 12, design: .monospaced)).foregroundColor(.blue)
                 }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Button(hub.timeCalibRunning ? "正在校对…" : "猫眼时间校对") { hub.calibrateWithMaoyan() }
+                        .font(.caption).buttonStyle(.borderedProminent).disabled(hub.timeCalibRunning)
+                    Text("校准后定时、倒计时全部按猫眼时间走").font(.caption2).foregroundColor(.secondary)
+                }
+                Text(hub.timeCalibStatus)
+                    .font(.caption2)
+                    .foregroundColor(hub.isTimeCalibrated ? Color.green : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 4) {
                 TextField("时", text: $targetHour).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 38)
@@ -412,7 +426,7 @@ struct HomeMergedView: View {
                 paramRow("单A 坐标 X", $axText, unit: "%", hint: "85")
                 paramRow("单A 坐标 Y", $ayText, unit: "%", hint: "92")
                 paramRow("单A 点击间隔", $aIvText, unit: "ms", hint: "120", isDecimal: false)
-                paramRow("单A 次数(0无限)", $preCountText, unit: "次", hint: "5", isDecimal: false)
+                paramRow("单A 次数(0无限)", $preCountText, unit: "次", hint: "35", isDecimal: false)
                 paramRow("触发词坐标 X", $trigXText, unit: "%", hint: "50")
                 paramRow("触发词坐标 Y", $trigYText, unit: "%", hint: "62")
             }
@@ -498,12 +512,13 @@ struct HomeMergedView: View {
         return "心跳:" + ageStr + " 桥:" + (hub.statusObj.bleReady ? "通" : "断") + " 蓝牙:" + ble.lastSentCommand
     }
 
-    private func countdownLabel(at date: Date) -> String {
+    private func countdownLabel() -> String {
         guard let target = computeActualFireMs() else { return "未设有效时间" }
-        let remain = max(0, Double(target) / 1000.0 - date.timeIntervalSince1970)
+        let remain = max(0, (Double(target) - hub.calibratedNowEpochMs()) / 1000.0)
         let mins = Int(remain) / 60
         let secs = remain - Double(mins * 60)
-        return String(format: "距目标还剩 %d分 %.2f秒", mins, secs)
+        let tag = hub.isTimeCalibrated ? "（按猫眼时间）" : "（按本机时间）"
+        return String(format: "距目标还剩 %d分 %.2f秒 ", mins, secs) + tag
     }
 
     private static func fmt(_ d: Date) -> String {
