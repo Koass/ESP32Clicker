@@ -87,18 +87,22 @@ struct LiveOCRConfig: Codable {
 
     var triggerWordList: [String] {
         let t = (triggerWordsText ?? "刷新")
-        return t.components(separatedBy: CharacterSet(charactersIn: ",，、\n\r;； ")).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        return LiveOCRConfig.splitWords(t)
     }
 
     var targetWordList: [String] {
         let t = (targetWordsText ?? "立即支付")
-        return t.components(separatedBy: CharacterSet(charactersIn: ",，、\n\r;； ")).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        return LiveOCRConfig.splitWords(t)
+    }
+
+    static func splitWords(_ t: String) -> [String] {
+        return t.components(separatedBy: CharacterSet(charactersIn: ",，、\n\r;； /|\t")).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
     var effectivePreAEnabled: Bool { preAEnabled ?? true }
     var effectivePreAX: Double { min(100.0, max(0.0, preAX ?? 85.0)) }
     var effectivePreAY: Double { min(100.0, max(0.0, preAY ?? 92.0)) }
-    var effectivePreAIntervalMs: Int { max(30, min(2000, preAIntervalMs ?? 120)) }
+    var effectivePreAIntervalMs: Int { max(30, min(10000, preAIntervalMs ?? 120)) }
     var effectivePreACount: Int { max(1, min(500, preACount ?? 5)) }
 
     var effectiveBlockKeywordsText: String {
@@ -116,7 +120,7 @@ struct LiveOCRConfig: Codable {
     }
 
     var effectiveTriggerX: Double { min(100.0, max(0.0, triggerX ?? 50.0)) }
-    var effectiveTriggerY: Double { min(100.0, max(0.0, triggerY ?? 50.0)) }
+    var effectiveTriggerY: Double { min(100.0, max(0.0, triggerY ?? 62.0)) }
     var effectiveActionX: Double { min(100.0, max(0.0, actionX ?? 85.0)) }
     var effectiveActionY: Double { min(100.0, max(0.0, actionY ?? 92.0)) }
 
@@ -466,5 +470,20 @@ struct SavedWordPair: Identifiable, Codable {
         self.id = UUID()
         self.triggers = triggers
         self.targets = targets
+    }
+}
+
+// 已保存的「点击参数方案」列表项（用于保存后再次读取）
+struct SavedParamPreset: Identifiable, Codable {
+    var id: UUID
+    var params: ClickParamsOnly
+    var savedAt: String
+
+    init(params: ClickParamsOnly) {
+        self.id = UUID()
+        self.params = params
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm:ss"
+        self.savedAt = f.string(from: Date())
     }
 }

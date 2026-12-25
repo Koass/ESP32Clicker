@@ -37,6 +37,7 @@ final class LiveOCRSyncHub: ObservableObject {
     }
     @Published var savedItems: [SavedTextItem] = [] // legacy 保留字段不用于新 UI
     @Published var savedWords: [SavedWordPair] = []
+    @Published var savedParamPresets: [SavedParamPreset] = []
     @Published var statusObj = LiveOCRStatus()
     @Published var bridgeOnline: Bool = false
     @Published var syncNote: String = "开启实时屏幕直播后，配置会自动同步给后台扩展"
@@ -56,8 +57,10 @@ final class LiveOCRSyncHub: ObservableObject {
     private var pushingManual = false
 
     private let paramsOnlyKey = "clickParamsOnlySeparateV1"
+    private let paramListKey = "clickParamPresetListV1"
     private let wordsLastKey = "wordsPairCurrentSeparateV1"
     private let wordsListKey = "wordsPairListSeparateV1"
+    private var pureATimer: Timer?
 
     private init() {
         self.config = LiveOCRConfig()
@@ -75,7 +78,7 @@ final class LiveOCRSyncHub: ObservableObject {
             // 首次使用按用户指定默认参数初始化
             config.preAX = 85; config.preAY = 92
             config.preAIntervalMs = 120; config.preACount = 5
-            config.triggerX = 50; config.triggerY = 50
+            config.triggerX = 50; config.triggerY = 62
             config.actionX = 85; config.actionY = 92
             config.globalClickGapSec = 0; config.intervalSec = 0.5
             config.clickIntervalMs = 200; config.clickTimes = 2
@@ -98,6 +101,10 @@ final class LiveOCRSyncHub: ObservableObject {
         if let ldata = UserDefaults.standard.data(forKey: wordsListKey),
            let arr = try? JSONDecoder().decode([SavedWordPair].self, from: ldata) {
             savedWords = arr
+        }
+        if let pdata = UserDefaults.standard.data(forKey: paramListKey),
+           let parr = try? JSONDecoder().decode([SavedParamPreset].self, from: pdata) {
+            savedParamPresets = parr
         }
         keepAliveEnabled = UserDefaults.standard.object(forKey: "liveOCRKeepAliveEnabled") as? Bool ?? true
 
@@ -271,6 +278,8 @@ final class LiveOCRSyncHub: ObservableObject {
     }
 
     func stopAll() {
+        pureATimer?.invalidate()
+        pureATimer = nil
         config.autoClick = false
         pushNow()
         testActionSilent("stop_click")
@@ -327,10 +336,85 @@ final class LiveOCRSyncHub: ObservableObject {
         if let data = try? JSONEncoder().encode(p) {
             UserDefaults.standard.set(data, forKey: paramsOnlyKey)
         }
+        savedParamPresets.insert(SavedParamPreset(params: p), at: 0)
+        if savedParamPresets.count > 20 { savedParamPresets.removeLast() }
+        if let listData = try? JSONEncoder().encode(savedParamPresets) {
+            UserDefaults.standard.set(listData, forKey: paramListKey)
+        }
         pushNow()
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
-        paramSavedNote = "点击参数已保存(" + f.string(from: Date()) + ")"
+        paramSavedNote = "参数已保存(" + f.string(from: Date()) + ")，点「读取参数」可取回"
+    }
+
+    // 读取：从磁盘读回上次「保存参数」存下的参数（不读取任何文字）
+    func loadSavedParamsFromDisk() -> ClickParamsOnly? {
+        guard let pdata = UserDefaults.standard.data(forKey: paramsOnlyKey),
+              let p = try? JSONDecoder().decode(ClickParamsOnly.self, from: pdata) else {
+            paramSavedNote = "还没有保存过参数，请先点「保存参数」"
+            return nil
+        }
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        paramSavedNote = "已读取已保存参数（" + f.string(from: Date()) + " 读取）"
+        return p
+    }
+
+    func deleteParamPreset(_ item: SavedParamPreset) {
+        savedParamPresets.removeAll { $0.id == item.id }
+        if let listData = try? JSONEncoder().encode(savedParamPresets) {
+            UserDefaults.standard.set(listData, forKey: paramListKey)
+        }
+    }
+
+    // 读取：从磁盘读回上次「保存文字」存下的触发词与目标词（不改动点击参数）
+    func loadLastWordsFromDisk() -> SavedWordPair? {
+        guard let wdata = UserDefaults.standard.data(forKey: wordsLastKey),
+              let w = try? JSONDecoder().decode(SavedWordPair.self, from: wdata) else {
+            textSavedNote = "还没有保存过文字，请先点「保存文字」"
+            return nil
+        }
+        textSavedNote = "已读取上次保存的文字"
+        return w
+    }
+
+    // 纯单A：直接由主 App 蓝牙下发 AUTOAT（times=0 表示无限循环，直到手动停止），不依赖抓屏扩展
+    func startPureSingleA(x: Double, y: Double, intervalMs: Int, times: Int) {
+        pureATimer?.invalidate()
+        pureATimer = nil
+        config.autoClick = false
+        pushNow()
+        guard let ble = bleRef else {
+            manualSyncResult = "蓝牙未连接：请先连接鼠标再开始单A"
+            return
+        }
+        ble.stopAutoClick()
+        ble.startPositionAutoClick(xPercent: x, yPercent: y, intervalMs: intervalMs, times: times)
+        let cntStr = times == 0 ? "无限循环" : String(times) + "次"
+        manualSyncResult = "纯单A已开始：(\(Int(x)),\(Int(y))) 间隔\(intervalMs)ms " + cntStr
+        statusObj.lastAction = manualSyncResult
+    }
+
+    func schedulePureSingleA(fireEpochMs: Double, x: Double, y: Double, intervalMs: Int, times: Int) {
+        pureATimer?.invalidate()
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        if fireEpochMs <= nowMs + 150 {
+            startPureSingleA(x: x, y: y, intervalMs: intervalMs, times: times)
+            return
+        }
+        config.autoClick = false
+        pushNow()
+        let fireDate = Date(timeIntervalSince1970: fireEpochMs / 1000.0)
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        manualSyncResult = "纯单A定时已设好：将于 " + f.string(from: fireDate) + " 开始"
+        let t = Timer(fire: fireDate, interval: 0, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            self.pureATimer = nil
+            self.startPureSingleA(x: x, y: y, intervalMs: intervalMs, times: times)
+        }
+        RunLoop.main.add(t, forMode: .common)
+        pureATimer = t
     }
 
     // 保存文字：只保存触发词与目标词文字组合，绝不改点击参数存档

@@ -287,7 +287,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let nowMs = nowTs * 1000.0
         if let armStart = armedStartEpochMs, nowMs < armStart {
             status.lastHit = matchedTrig != nil ? "当前有触发词「\(matchedTrig!)」" : "当前无触发词"
-            status.lastAction = String(format: "定时未到：约 %.1f 秒后开始「先单A再实时找字」（只识别不点击）", (armStart - nowMs) / 1000.0)
+            let flowName = currentConfig.effectivePreAEnabled ? "先单A再实时找字" : "实时找字"
+            status.lastAction = String(format: "定时未到：约 %.1f 秒后开始「" + flowName + "」（只识别不点击）", (armStart - nowMs) / 1000.0)
             return
         }
 
