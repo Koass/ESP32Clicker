@@ -357,22 +357,25 @@ struct NameFlashCfg {
 };
 #define NAME_FLASH_MAGIC 0x4D4E3246UL
 
-static uint32_t nameCfgCrc(const NameFlashCfg& c) {
-  const uint8_t* b = reinterpret_cast<const uint8_t*>(&c);
+static uint32_t nameCfgCrcBytes(const uint8_t* b, size_t startIdx, size_t totalLen) {
   uint32_t h = 2166136261u;
-  for (size_t i = 8; i < sizeof(NameFlashCfg); i++) {
+  for (size_t i = startIdx; i < totalLen; i++) {
     h ^= b[i];
     h *= 16777619u;
   }
   return h;
 }
 
-static bool readNameFlashCfg(NameFlashCfg& out) {
+static bool readNameFlashRaw(uint8_t* out, size_t outSize) {
   const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "coredump");
-  if (!part) return false;
-  if (esp_partition_read(part, 0, &out, sizeof(out)) != ESP_OK) return false;
-  if (out.magic != NAME_FLASH_MAGIC) return false;
-  return out.crc == nameCfgCrc(out);
+  if (!part || outSize < sizeof(NameFlashCfg)) return false;
+  NameFlashCfg c;
+  if (esp_partition_read(part, 0, &c, sizeof(c)) != ESP_OK) return false;
+  if (c.magic != NAME_FLASH_MAGIC) return false;
+  uint32_t want = nameCfgCrcBytes(reinterpret_cast<const uint8_t*>(&c), 8, sizeof(NameFlashCfg));
+  if (c.crc != want) return false;
+  memcpy(out, &c, sizeof(c));
+  return true;
 }
 
 static void writeNameFlashCfg(const String& name, bool randBoot) {
@@ -384,7 +387,7 @@ static void writeNameFlashCfg(const String& name, bool randBoot) {
   c.randBoot = randBoot ? 1 : 0;
   strncpy(c.name, name.c_str(), sizeof(c.name) - 1);
   c.name[sizeof(c.name) - 1] = '\0';
-  c.crc = nameCfgCrc(c);
+  c.crc = nameCfgCrcBytes(reinterpret_cast<const uint8_t*>(&c), 8, sizeof(NameFlashCfg));
   if (esp_partition_erase_range(part, 0, 4096) == ESP_OK) {
     esp_partition_write(part, 0, &c, sizeof(c));
   }
@@ -949,7 +952,7 @@ void setup() {
     String savedName = "";
     bool randBoot = false;
     NameFlashCfg fc;
-    if (readNameFlashCfg(fc)) {
+    if (readNameFlashRaw(reinterpret_cast<uint8_t*>(&fc), sizeof(fc))) {
       randBoot = (fc.randBoot != 0);
       savedName = String(fc.name);
     } else {
