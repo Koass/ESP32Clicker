@@ -430,7 +430,6 @@ bool applyDeviceName(const String& rawName, bool persist, bool reply) {
   g_rtcName[sizeof(g_rtcName) - 1] = '\0';
   g_nameCfgMagic = NAME_CFG_MAGIC;
   if (persist) {
-    Serial.printf("[NAMECFG] loaded randBoot=%d name=%s\n", randBoot ? 1 : 0, g_deviceName.c_str());
     writeNameFlashCfg(g_deviceName, g_randBootFlag);
   }
 
@@ -974,6 +973,7 @@ void setup() {
     } else {
       g_deviceName = String(DEVICE_NAME);
     }
+    Serial.printf("[NAMECFG] loaded randBoot=%d name=%s\n", randBoot ? 1 : 0, g_deviceName.c_str());
     writeNameFlashCfg(g_deviceName, g_randBootFlag);
   }
 
