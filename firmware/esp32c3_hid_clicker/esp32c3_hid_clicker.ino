@@ -398,7 +398,7 @@ static void writeNameFlashCfg(const String& name, bool randBoot) {
   c.crc = nameCfgCrcBytes(reinterpret_cast<const uint8_t*>(&c), 8, sizeof(NameFlashCfg));
   uint32_t physCap = 0;
   esp_flash_get_physical_size(esp_flash_default_chip, &physCap);
-  Serial.printf("[NAMECFG] chip physCap=0x%X size_field=0x%X\n", (unsigned)physCap, (unsigned)esp_flash_default_chip->chip_size);
+  Serial.printf("[NAMECFG] chip physCap=0x%X\n", (unsigned)physCap);
   uint32_t testAddrs[3] = {0x1F0000, 0x280000, 0x380000};
   for (int ti = 0; ti < 3; ti++) {
     uint32_t ta = testAddrs[ti];
