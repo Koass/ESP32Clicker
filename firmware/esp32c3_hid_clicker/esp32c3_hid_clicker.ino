@@ -368,12 +368,14 @@ static uint32_t nameCfgCrcBytes(const uint8_t* b, size_t startIdx, size_t totalL
 
 static bool readNameFlashRaw(uint8_t* out, size_t outSize) {
   const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "coredump");
-  if (!part || outSize < sizeof(NameFlashCfg)) return false;
+  if (!part || outSize < sizeof(NameFlashCfg)) { Serial.println("[NAMECFG] part null or size err"); return false; }
   NameFlashCfg c;
-  if (esp_partition_read(part, 0, &c, sizeof(c)) != ESP_OK) return false;
-  if (c.magic != NAME_FLASH_MAGIC) return false;
+  memset(&c, 0, sizeof(c));
+  esp_err_t rerr = esp_partition_read(part, 0, &c, sizeof(c));
+  if (rerr != ESP_OK) { Serial.printf("[NAMECFG] read err %d\n", (int)rerr); return false; }
+  if (c.magic != NAME_FLASH_MAGIC) { Serial.printf("[NAMECFG] magic mismatch %08X size=%u\n", (unsigned)c.magic, (unsigned)sizeof(NameFlashCfg)); return false; }
   uint32_t want = nameCfgCrcBytes(reinterpret_cast<const uint8_t*>(&c), 8, sizeof(NameFlashCfg));
-  if (c.crc != want) return false;
+  if (c.crc != want) { Serial.printf("[NAMECFG] crc mismatch got %08X want %08X\n", (unsigned)c.crc, (unsigned)want); return false; }
   memcpy(out, &c, sizeof(c));
   return true;
 }
@@ -428,6 +430,7 @@ bool applyDeviceName(const String& rawName, bool persist, bool reply) {
   g_rtcName[sizeof(g_rtcName) - 1] = '\0';
   g_nameCfgMagic = NAME_CFG_MAGIC;
   if (persist) {
+    Serial.printf("[NAMECFG] loaded randBoot=%d name=%s\n", randBoot ? 1 : 0, g_deviceName.c_str());
     writeNameFlashCfg(g_deviceName, g_randBootFlag);
   }
 
