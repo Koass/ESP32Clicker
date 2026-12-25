@@ -373,7 +373,7 @@ static bool readNameFlashRaw(uint8_t* out, size_t outSize) {
   size_t off = part->size - 4096; // 使用 spiffs 末尾扇区，避开任何启动初始化
   NameFlashCfg c;
   memset(&c, 0, sizeof(c));
-  esp_err_t rerr = esp_flash_read(esp_flash_default_chip, &c, 0x3FF000, sizeof(c));
+  esp_err_t rerr = esp_flash_read(esp_flash_default_chip, &c, 0x1F0000, sizeof(c));
   uint8_t rawbuf[8]; memset(rawbuf, 0, 8);
   esp_flash_read(esp_flash_default_chip, rawbuf, part->address + off, 8);
   Serial.printf("[NAMECFG] READ part=%p addr=0x%X size=0x%X off=0x%X phys=0x%X raw8=%02X%02X%02X%02X %02X%02X%02X%02X\n", part, (unsigned)part->address, (unsigned)part->size, (unsigned)off, (unsigned)(part->address + off), rawbuf[0],rawbuf[1],rawbuf[2],rawbuf[3],rawbuf[4],rawbuf[5],rawbuf[6],rawbuf[7]);
@@ -396,12 +396,21 @@ static void writeNameFlashCfg(const String& name, bool randBoot) {
   strncpy(c.name, name.c_str(), sizeof(c.name) - 1);
   c.name[sizeof(c.name) - 1] = '\0';
   c.crc = nameCfgCrcBytes(reinterpret_cast<const uint8_t*>(&c), 8, sizeof(NameFlashCfg));
-  // 直接用 esp_flash_* 驱动写测试，绕开分区表
-  esp_err_t e1 = esp_flash_erase_region(esp_flash_default_chip, 0x3FF000, 4096);
-  esp_err_t e2 = esp_flash_write(esp_flash_default_chip, &c, 0x3FF000, sizeof(c));
-  uint8_t chk[8] = {0};
-  esp_flash_read(esp_flash_default_chip, chk, 0x3FF000, 8);
-  Serial.printf("[NAMECFG] RAWFLASH phys=0x3FF000 erase=%d write=%d read=%02X %02X %02X %02X (expect 46 32 4E 4D)\n", (int)e1, (int)e2, chk[0], chk[1], chk[2], chk[3]);
+  uint32_t physCap = 0;
+  esp_flash_get_physical_size(esp_flash_default_chip, &physCap);
+  Serial.printf("[NAMECFG] chip physCap=0x%X size_field=0x%X\n", (unsigned)physCap, (unsigned)esp_flash_default_chip->chip_size);
+  uint32_t testAddrs[3] = {0x1F0000, 0x280000, 0x380000};
+  for (int ti = 0; ti < 3; ti++) {
+    uint32_t ta = testAddrs[ti];
+    esp_err_t e1 = esp_flash_erase_region(esp_flash_default_chip, ta, 4096);
+    esp_err_t e2 = esp_flash_write(esp_flash_default_chip, &c, ta, sizeof(c));
+    uint8_t chk[8] = {0};
+    esp_err_t e3 = esp_flash_read(esp_flash_default_chip, chk, ta, 8);
+    Serial.printf("[NAMECFG] ADDR 0x%X e=%d/%d/%d read=%02X %02X %02X %02X\n", (unsigned)ta, (int)e1, (int)e2, (int)e3, chk[0], chk[1], chk[2], chk[3]);
+  }
+  // 若 0x1F0000 可写可用，把正式配置也写到 0x1F0000
+  esp_flash_erase_region(esp_flash_default_chip, 0x1F0000, 4096);
+  esp_flash_write(esp_flash_default_chip, &c, 0x1F0000, sizeof(c));
 }
 
 // 应用并保存蓝牙名（广播名 UTF-8 长度限制在 18 字节内，确保 31 字节广播包不溢出，且不会截断半个汉字）
