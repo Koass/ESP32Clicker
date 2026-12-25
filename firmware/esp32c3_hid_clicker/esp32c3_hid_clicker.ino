@@ -43,9 +43,9 @@
 #define DEVICE_NAME   "ESP32-Mouse"
 static String g_deviceName = String(DEVICE_NAME);
 #define NAME_RTC_MAGIC 0x4E414D31UL
-RTC_DATA_ATTR static uint32_t g_nameRtcMagic = 0;
-RTC_DATA_ATTR static char g_rtcName[24] = {0};
-RTC_DATA_ATTR static uint8_t g_rtcRandBoot = 0;
+RTC_NOINIT_ATTR static uint32_t g_nameRtcMagic;
+RTC_NOINIT_ATTR static char g_rtcName[24];
+RTC_NOINIT_ATTR static uint8_t g_rtcRandBoot;
 static bool g_randBootFlag = false;
 #define BOOT_PIN      9
 
