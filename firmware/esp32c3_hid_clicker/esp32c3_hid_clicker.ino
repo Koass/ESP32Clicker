@@ -42,11 +42,6 @@
 
 #define DEVICE_NAME   "ESP32-Mouse"
 static String g_deviceName = String(DEVICE_NAME);
-#define NAME_RTC_MAGIC 0x4E414D31UL
-RTC_NOINIT_ATTR static uint32_t g_nameRtcMagic;
-RTC_NOINIT_ATTR static char g_rtcName[24];
-RTC_NOINIT_ATTR static uint8_t g_rtcRandBoot;
-static bool g_randBootFlag = false;
 #define BOOT_PIN      9
 
 #define NUS_SERVICE_UUID "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -334,102 +329,7 @@ void tapRelativeImmediate() {
   sendRelReport(0x00, 0, 0, 0);
 }
 
-String makeRandomMouseName() {
-  const char* chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  size_t n = strlen(chars);
-  String out = "Mouse-";
-  for (int i = 0; i < 4; i++) {
-    out += chars[esp_random() % n];
-  }
-  return out;
-}
-
-bool applyDeviceName(const String& rawName, bool reply) {
-  String clean = rawName;
-  clean.trim();
-  String filtered = "";
-  for (size_t i = 0; i < clean.length(); i++) {
-    uint8_t b = (uint8_t)clean[i];
-    if (b >= 32 && b != '\n' && b != '\r') filtered += (char)b;
-  }
-  clean = filtered;
-
-  int blen = clean.length();
-  int cut = 0, i = 0;
-  while (i < blen) {
-    uint8_t b = (uint8_t)clean[i];
-    int cb = 1;
-    if ((b & 0x80) == 0) cb = 1;
-    else if ((b & 0xE0) == 0xC0) cb = 2;
-    else if ((b & 0xF0) == 0xE0) cb = 3;
-    else if ((b & 0xF8) == 0xF0) cb = 4;
-    if (cut + cb > 18) break;
-    cut += cb;
-    i += cb;
-  }
-  clean = clean.substring(0, cut);
-  if (clean.length() == 0) {
-    if (reply) notifyText("ERR empty name");
-    return false;
-  }
-
-  g_deviceName = clean;
-  // 记录到 RTC 内存（软重启保留；长期持久化由 iPhone App UserDefaults 在重连时下发）
-  strncpy(g_rtcName, g_deviceName.c_str(), sizeof(g_rtcName) - 1);
-  g_rtcName[sizeof(g_rtcName) - 1] = '\0';
-  g_nameRtcMagic = NAME_RTC_MAGIC;
-
-  if (reply) notifyText("OK NAME " + g_deviceName);
-
-  // 更新 GAP 设备名与广播名，不断开当前 NUS 连接
-  NimBLEDevice::setDeviceName(g_deviceName.c_str());
-  NimBLEAdvertising* pAdv = NimBLEDevice::getAdvertising();
-  if (pAdv != nullptr) {
-    bool wasAdv = pAdv->isAdvertising();
-    pAdv->stop();
-    pAdv->setName(g_deviceName.c_str());
-    if (wasAdv) pAdv->start();
-  }
-  Serial.println("[BT] 蓝牙名已更新为: " + g_deviceName);
-  return true;
-}
-
-void handleCommand(String rawLine) {
-  rawLine.trim();
-  if (rawLine.length() == 0) return;
-
-  if (rawLine.length() > 5 && rawLine.substring(0, 5).equalsIgnoreCase("NAME ")) {
-    applyDeviceName(rawLine.substring(5), true);
-    return;
-  }
-  if (rawLine.equalsIgnoreCase("RANDNAME")) {
-    applyDeviceName(makeRandomMouseName(), true);
-    return;
-  }
-  if (rawLine.length() >= 8 && rawLine.substring(0, 8).equalsIgnoreCase("RANDBOOT")) {
-    String arg = rawLine.substring(8);
-    arg.trim();
-    bool on = (arg == "1" || arg.equalsIgnoreCase("ON") || arg.equalsIgnoreCase("true"));
-    g_randBootFlag = on;
-    g_rtcRandBoot = on ? 1 : 0;
-    g_nameRtcMagic = NAME_RTC_MAGIC;
-    notifyText(String("OK RANDBOOT ") + (on ? "1" : "0"));
-    return;
-  }
-  if (rawLine.equalsIgnoreCase("GETNAME")) {
-    notifyText("OK NAME " + g_deviceName);
-    notifyText(String("OK RANDBOOT ") + (g_randBootFlag ? "1" : "0"));
-    return;
-  }
-  if (rawLine.equalsIgnoreCase("RESTART")) {
-    notifyText("OK RESTART rebooting");
-    Serial.flush();
-    delay(200);
-    esp_restart();
-    return;
-  }
-
-  String cmd = rawLine;
+void handleCommand(String cmd) {
   cmd.trim();
   if (cmd.length() == 0) return;
   cmd.toUpperCase();
@@ -887,25 +787,25 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
   }
 };
 
+// 板子上电自动生成随机蓝牙名：Mouse- 加 4 位随机字母数字（不含易混淆的 O/0/I/1）
+String makeRandomMouseName() {
+  const char* chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  size_t n = strlen(chars);
+  String out = "Mouse-";
+  for (int i = 0; i < 4; i++) {
+    out += chars[esp_random() % n];
+  }
+  return out;
+}
+
 void setup() {
   Serial.begin(115200);
   delay(200);
   pinMode(BOOT_PIN, INPUT_PULLUP);
 
-  Serial.println("=== ESP32-C3 HID Clicker v2.4 启动（支持随机蓝牙名） ===");
+  Serial.println("=== ESP32-C3 HID Clicker v2.5 启动（固件自动随机蓝牙名） ===");
 
-  if (g_nameRtcMagic == NAME_RTC_MAGIC) {
-    g_randBootFlag = (g_rtcRandBoot != 0);
-    String rn = String(g_rtcName);
-    if (g_randBootFlag) {
-      g_deviceName = makeRandomMouseName();
-      strncpy(g_rtcName, g_deviceName.c_str(), sizeof(g_rtcName) - 1);
-      g_rtcName[sizeof(g_rtcName) - 1] = '\0';
-    } else if (rn.length() > 0 && rn.length() <= 18) {
-      g_deviceName = rn;
-    }
-  }
-
+  g_deviceName = makeRandomMouseName();
   NimBLEDevice::init(g_deviceName.c_str());
   NimBLEDevice::setSecurityAuth(true, false, true);
 
@@ -935,7 +835,7 @@ void setup() {
   pAdv->setName(g_deviceName.c_str());
   pAdv->start();
 
-  Serial.println("广播已开启：设备名 " + g_deviceName);
+  Serial.println("广播已开启：板端随机蓝牙名 " + g_deviceName);
   Serial.println("新功能指令：ABSEQ / ATABSEQ / DUAL / ATDUAL / TAPAT / TIME / NOW / AT / CLEARBONDS");
 }
 

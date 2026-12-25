@@ -32,7 +32,6 @@ struct HomeMergedView: View {
     @State private var targetText: String = "立即支付"
     @State private var showWordsList = false
     @State private var showParamsList = false
-    @State private var btNameText: String = ""
 
     // 点击参数（只属于「保存参数 / 读取参数」，一行一个参数）
     @State private var axText: String = "85"
@@ -192,7 +191,7 @@ struct HomeMergedView: View {
         collectWords()
         guard ble.isChannelReady else {
             ble.startScanning()
-            hub.manualSyncResult = "请先连接鼠标蓝牙通道再开始"
+            hub.manualSyncResult = "请先在上方列表手动点击设备连接鼠标蓝牙"
             return
         }
         let localNowMs = Date().timeIntervalSince1970 * 1000.0
@@ -315,12 +314,8 @@ struct HomeMergedView: View {
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())
-        .onReceive(ble.$lastKnownBoardName) { nm in
-            if !nm.isEmpty { self.btNameText = nm }
-        }
         .onAppear {
             hub.attachBLE(ble)
-            btNameText = ble.lastKnownBoardName
             trigText = hub.config.triggerWordsText ?? "刷新"
             targetText = hub.config.targetWordsText ?? "立即支付"
             axText = fmtNum(hub.config.effectivePreAX)
@@ -395,30 +390,44 @@ struct HomeMergedView: View {
 
     @ViewBuilder
     private var sectionPrepare: some View {
-        Section(header: Text("2. 连接与抓屏准备")) {
+        Section(header: Text("2. 连接与抓屏准备（手动连接蓝牙）")) {
             HStack(spacing: 8) {
                 Circle().fill(ble.isChannelReady ? Color.green : Color.orange).frame(width: 9, height: 9)
-                Text(ble.isChannelReady ? "鼠标蓝牙已连接" : "鼠标未连接").font(.subheadline)
+                Text(ble.isChannelReady ? ("已连接：" + ble.connectedDeviceName) : "鼠标未连接").font(.subheadline).lineLimit(1)
                 Spacer()
-                Button(ble.isChannelReady ? "断开" : "连接鼠标") {
-                    if ble.isChannelReady { ble.disconnect() } else { ble.startScanning() }
+                Button(ble.isChannelReady ? "断开" : (ble.isScanning ? "停止搜索" : "搜索蓝牙")) {
+                    if ble.isChannelReady {
+                        ble.disconnect()
+                    } else if ble.isScanning {
+                        ble.stopScan()
+                    } else {
+                        ble.startScanning()
+                    }
                 }.font(.caption).buttonStyle(.borderedProminent)
             }.disabled(!ble.isBluetoothReady)
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    TextField("蓝牙名(≤6汉字/18字母)", text: $btNameText).font(.caption).textFieldStyle(.roundedBorder)
-                    Button("随机一个") {
-                        let nm = ble.randomizeBoardName()
-                        self.btNameText = nm
-                    }.font(.caption2).buttonStyle(.borderedProminent)
-                    Button("改名") { ble.renameBoard(to: btNameText) }.font(.caption2).buttonStyle(.bordered)
+
+            if !ble.isChannelReady {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(ble.discoveredDevices.isEmpty ? (ble.isScanning ? "正在搜索附近鼠标蓝牙，搜到后请在下方手动点击…" : "蓝牙不会自动连接：点「搜索蓝牙」后在下方手动选择设备") : "点击下方设备手动连接（信号越强越靠上）：")
+                        .font(.caption2).foregroundColor(.secondary)
+                    Group {
+                        ForEach(Array(ble.discoveredDevices.prefix(8))) { dev in
+                            Button(action: { ble.connect(to: dev.peripheral) }) {
+                                HStack(spacing: 6) {
+                                    Text(dev.name).font(.callout).foregroundColor(.primary).lineLimit(1)
+                                    if dev.isTargetName {
+                                        Text("鼠标").font(.caption2).foregroundColor(.blue)
+                                    }
+                                    Spacer()
+                                    Text("\(dev.rssi)dBm").font(.caption2).foregroundColor(.secondary)
+                                    Image(systemName: "link").font(.caption2).foregroundColor(.blue)
+                                }
+                            }
+                        }
+                    }
                 }
-                HStack(spacing: 8) {
-                    Toggle("每次开机随机蓝牙名", isOn: Binding(get: { ble.randomNameOnBoot }, set: { ble.setRandomNameOnBoot($0) })).font(.caption2)
-                    Button("读取") { ble.queryBoardName() }.font(.caption2)
-                }
-                Text("当前板子名：" + ble.lastKnownBoardName + "（名字存在手机自动同步，不影响配对）").font(.caption2).foregroundColor(.secondary)
             }
+
             HStack {
                 SystemBroadcastPickerBox().frame(width: 42, height: 42)
                 Text("点蓝钮开屏幕抓屏（纯单A模式不用开）").font(.caption2)
@@ -597,7 +606,7 @@ struct DeviceLogView: View {
                             Button("重置蓝牙配对") { ble.clearPairingAndReset() }.font(.caption)
                         }
                     } else {
-                        Button(ble.isScanning ? "停止扫描" : "扫描并自动连接 ESP32-Mouse") {
+                        Button(ble.isScanning ? "停止扫描" : "搜索附近鼠标蓝牙（手动连接）") {
                             if ble.isScanning { ble.stopScan() } else { ble.startScanning() }
                         }.disabled(!ble.isBluetoothReady)
                     }
