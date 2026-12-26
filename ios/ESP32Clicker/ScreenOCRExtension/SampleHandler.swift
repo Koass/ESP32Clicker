@@ -357,6 +357,60 @@ final class SampleHandler: RPBroadcastSampleHandler {
             return
         }
 
+        // 并行点A模式：A 由 ESP32 本地无限循环点（OCR 识别期间从不中断），扩展只在命中时通知主 App 插点并自动恢复 A
+        if currentConfig.effectiveParallelMode {
+            let axRaw = Int((currentConfig.effectivePreAX / 100.0 * 32767.0).rounded())
+            let ayRaw = Int((currentConfig.effectivePreAY / 100.0 * 32767.0).rounded())
+            let aIv = max(30, min(10000, currentConfig.effectivePreAIntervalMs))
+
+            if let mt = matchedTrig {
+                status.lastHit = "并行点A中：有触发词「\(mt)」"
+                if currentConfig.effectiveTapTriggerOnRefresh {
+                    let tx = currentConfig.effectiveTriggerX
+                    let ty = currentConfig.effectiveTriggerY
+                    let xRaw = Int((min(100, max(0, tx)) / 100.0 * 32767.0).rounded())
+                    let yRaw = Int((min(100, max(0, ty)) / 100.0 * 32767.0).rounded())
+                    let times = max(1, min(20, currentConfig.clickTimes))
+                    let interval = max(50, min(2000, currentConfig.clickIntervalMs))
+                    forwardCommandToApp("PARA_TAPAT \(xRaw) \(yRaw) \(times) \(interval) \(axRaw) \(ayRaw) \(aIv)", reason: "并行插点触发坐标")
+                    lastAnyClickTime = nowTs
+                    status.lastAction = "并行模式：去点触发坐标，点完自动接着点 A"
+                } else {
+                    status.lastAction = "并行模式：有触发词不点目标，A 保持一直点"
+                }
+                return
+            }
+
+            if let eb = extraBlock {
+                status.lastAction = "并行模式：含排除词「\(eb)」，A 继续点，本次不插点目标"
+                return
+            }
+
+            if targetWords.isEmpty {
+                forwardParallelTarget(currentConfig, axRaw: axRaw, ayRaw: ayRaw, aIv: aIv)
+                lastAnyClickTime = nowTs
+                status.lastHit = "并行模式：触发词已消失（目标词留空直接点）"
+                return
+            }
+
+            var matchedTarget: String? = nil
+            for gw in targetWords {
+                let gn = gw.components(separatedBy: .whitespacesAndNewlines).joined()
+                if items.contains(where: { $0.norm.localizedCaseInsensitiveContains(gn) }) {
+                    matchedTarget = gw
+                    break
+                }
+            }
+            if let gt = matchedTarget {
+                forwardParallelTarget(currentConfig, axRaw: axRaw, ayRaw: ayRaw, aIv: aIv)
+                lastAnyClickTime = nowTs
+                status.lastHit = "并行模式：识别到目标词「\(gt)」"
+            } else {
+                status.lastAction = "并行模式：A 一直在点，等待目标词（" + targetWords.joined(separator: " / ") + "）"
+            }
+            return
+        }
+
         // 分支 1：有触发词（有刷新）→ 不点目标词
         if let mt = matchedTrig {
             status.lastHit = "有触发词「\(mt)」（不点目标词）"
@@ -421,6 +475,17 @@ final class SampleHandler: RPBroadcastSampleHandler {
             status.lastHit = "触发词已消失（直接点目标）"
         }
         status.lastAction = "已点目标坐标 (\(xRaw),\(yRaw)) x\(times)"
+    }
+
+    private func forwardParallelTarget(_ currentConfig: LiveOCRConfig, axRaw: Int, ayRaw: Int, aIv: Int) {
+        let ax = currentConfig.effectiveActionX
+        let ay = currentConfig.effectiveActionY
+        let xRaw = Int((min(100, max(0, ax)) / 100.0 * 32767.0).rounded())
+        let yRaw = Int((min(100, max(0, ay)) / 100.0 * 32767.0).rounded())
+        let times = max(1, min(20, currentConfig.clickTimes))
+        let interval = max(50, min(2000, currentConfig.clickIntervalMs))
+        forwardCommandToApp("PARA_TAPAT \(xRaw) \(yRaw) \(times) \(interval) \(axRaw) \(ayRaw) \(aIv)", reason: "并行插点目标坐标")
+        status.lastAction = "并行模式：去点目标坐标(\(xRaw),\(yRaw)) x\(times)，随后自动接着点 A"
     }
 
     private func nowTsSafe() -> TimeInterval { Date().timeIntervalSince1970 }

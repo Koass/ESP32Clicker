@@ -70,6 +70,10 @@ final class LiveOCRSyncHub: ObservableObject {
     private let wordsLastKey = "wordsPairCurrentSeparateV1"
     private let wordsListKey = "wordsPairListSeparateV1"
     private var pureATimer: Timer?
+    // 并行点A模式：OCR 插点坐标与恢复点 A 的串行调度状态
+    private var parallelSessionActive: Bool = false
+    private var parallelTapBusy: Bool = false
+    private var parallelResumeWorkItem: DispatchWorkItem?
 
     private init() {
         self.config = LiveOCRConfig()
@@ -152,7 +156,7 @@ final class LiveOCRSyncHub: ObservableObject {
         if cmdServer == nil {
             let srv = LoopbackCommandServer { [weak self] cmd in
                 DispatchQueue.main.async {
-                    self?.bleRef?.send(cmd)
+                    self?.handleIncomingLoopbackCommand(cmd)
                 }
             }
             srv.start()
@@ -323,12 +327,69 @@ final class LiveOCRSyncHub: ObservableObject {
     }
 
     func stopAll() {
+        resetParallelSession()
         pureATimer?.invalidate()
         pureATimer = nil
         config.autoClick = false
         config.externalPreATiming = false
+        config.parallelMode = false
         pushNow()
         testActionSilent("stop_click")
+        // 直接停掉主 App 蓝牙通道上的循环连点（即使抓屏扩展未运行也能停掉无限点A）
+        bleRef?.stopAutoClick()
+    }
+
+    func resetParallelSession() {
+        parallelSessionActive = false
+        parallelTapBusy = false
+        parallelResumeWorkItem?.cancel()
+        parallelResumeWorkItem = nil
+    }
+
+    func beginParallelSession() {
+        resetParallelSession()
+        parallelSessionActive = true
+    }
+
+    /// 处理扩展经 18766 发来的指令：并行模式组合指令 PARA_TAPAT 会「暂停A→点指定坐标→自动恢复点A」，其余指令原样转发蓝牙
+    private func handleIncomingLoopbackCommand(_ cmd: String) {
+        guard cmd.hasPrefix("PARA_TAPAT ") else {
+            bleRef?.send(cmd)
+            return
+        }
+        guard parallelSessionActive, config.autoClick else { return }
+        // 上一次插点还没恢复完 A 时忽略重复触发，避免同一词停在屏幕上把 A 反复打断
+        guard !parallelTapBusy else { return }
+
+        let parts = cmd.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+        guard parts.count >= 8,
+              let tx = Int(parts[1]), let ty = Int(parts[2]),
+              let times = Int(parts[3]), let ivMs = Int(parts[4]),
+              let ax = Int(parts[5]), let ay = Int(parts[6]),
+              let aIv = Int(parts[7]) else {
+            return
+        }
+        let safeTimes = max(1, min(20, times))
+        let safeIv = max(50, min(2000, ivMs))
+        let tapDurSec = Double(safeTimes * safeIv) / 1000.0
+
+        parallelTapBusy = true
+        // 1. 停止板上的无限点 A 循环并去点目标/触发坐标（固件 startJob 顺序执行，不会打架）
+        bleRef?.send("STOP")
+        bleRef?.send("TAPAT \(tx) \(ty) \(safeTimes) \(safeIv)")
+        statusObj.lastAction = "并行点A：插点坐标(\(tx),\(ty)) x\(safeTimes)，随后自动接着点 A"
+
+        // 2. 点完后恢复无限点 A（times=0 表示无限循环）
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.parallelResumeWorkItem = nil
+            guard self.parallelSessionActive, self.config.autoClick else { return }
+            self.bleRef?.send("AUTOAT \(ax) \(ay) \(max(30, min(10000, aIv))) 0")
+            self.parallelTapBusy = false
+        }
+        parallelResumeWorkItem?.cancel()
+        parallelResumeWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + tapDurSec + 0.22, execute: work)
     }
 
     func testAction(_ action: String) {

@@ -178,11 +178,13 @@ struct HomeMergedView: View {
     private func modeHintText() -> String {
         switch execMode {
         case 1:
-            return "当前：只点单A。定时开始会提前把任务预装进 ESP32，到点由板子直接准点按下（次数0=无限）。"
+            return "当前：只点单A（纯单A）。定时开始会提前预装进 ESP32，到点板子直接按下（次数0=无限）。"
         case 2:
-            return "当前：跳过单A，到点直接实时识别找字（到点前不跑OCR，到点后第一帧立即识别）。"
+            return "当前：纯实时找字，跳过单A，到点直接识别点击（需先开抓屏）。"
+        case 3:
+            return "当前：并行点A——A 在板子上一直点不停（含OCR识别间隙），OCR 并行识别屏幕，命中条件时去插点目标坐标、点完自动接着点 A。需开抓屏。"
         default:
-            return "当前：定时时第一步单A预装进 ESP32 准点按下，点完自动进入实时找字（需先开抓屏）。"
+            return "当前：先A后实时——定时时第一步单A预装进 ESP32 准点按下，点完自动进入实时找字（需先开抓屏）。"
         }
     }
 
@@ -209,8 +211,37 @@ struct HomeMergedView: View {
         let remainDelayMs = max(0.0, Double(targetMsVal) - hub.calibratedNowEpochMs())
         let armLocalTargetMs = timed ? Int64((localNowMs + remainDelayMs).rounded()) : Int64(localNowMs.rounded())
         hub.setKeepAlive(true)
+        hub.resetParallelSession()
+        hub.config.parallelMode = false
 
-        if execMode == 1 {
+        if execMode == 3 {
+            let ax = doubleFrom(axText, fallback: 85, minV: 0, maxV: 100)
+            let ay = doubleFrom(ayText, fallback: 92, minV: 0, maxV: 100)
+            let iv = intFrom(aIvText, fallback: 120, minV: 30, maxV: 10000)
+            hub.config.parallelMode = true
+            hub.config.preAEnabled = false
+            hub.config.externalPreATiming = false
+            let remainMs = Double(targetMsVal) - hub.calibratedNowEpochMs()
+
+            if timed && remainMs > 1800 {
+                // 用 ESP32 本地 AT times=0 预装无限点 A：到点准点一直点 A，扩展在旁并行识别
+                if hub.preloadExactJobOnESP32(targetMaoyanMs: targetMsVal, intervalMs: iv, times: 0, x: ax, y: ay) {
+                    hub.config.parallelMode = true
+                    hub.config.preAEnabled = false
+                    hub.beginParallelSession()
+                    hub.armLiveNow(mode: 2, delaySec: 0, targetActualMs: armLocalTargetMs, burstCmd: nil, burstEnabled: false)
+                    hub.manualSyncResult = "并行点A已预装：到点 ESP32 一直点 A，识别命中自动插点后继续点 A"
+                    return
+                }
+            }
+
+            hub.beginParallelSession()
+            ble.startPositionAutoClick(xPercent: ax, yPercent: ay, intervalMs: iv, times: 0)
+            hub.config.parallelMode = true
+            hub.config.preAEnabled = false
+            hub.armLiveNow(mode: 0, delaySec: 0, targetActualMs: armLocalTargetMs, burstCmd: nil, burstEnabled: false)
+            hub.manualSyncResult = "并行点A已开始：A 一直在点，OCR 命中自动插点后继续点 A"
+        } else if execMode == 1 {
             let cnt = intFrom(preCountText, fallback: 35, minV: 0, maxV: 100000)
             let iv = intFrom(aIvText, fallback: 120, minV: 30, maxV: 10000)
             let x = doubleFrom(axText, fallback: 85, minV: 0, maxV: 100)
@@ -375,8 +406,9 @@ struct HomeMergedView: View {
             }
             Picker("执行模式", selection: $execMode) {
                 Text("先A后实时").tag(0)
-                Text("只点单A").tag(1)
-                Text("只实时找字").tag(2)
+                Text("纯单A").tag(1)
+                Text("纯实时").tag(2)
+                Text("并行点A").tag(3)
             }.pickerStyle(.segmented)
             HStack(spacing: 8) {
                 Button("定时开始") { startByMode(timed: true) }.font(.subheadline).buttonStyle(.borderedProminent)
