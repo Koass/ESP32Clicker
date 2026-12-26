@@ -655,6 +655,11 @@ extension BLEController: CBPeripheralDelegate {
             lastReply = clean
             appendLog("← \(clean)")
 
+            if clean.hasPrefix("ERR") && lastSentCommand.hasPrefix("FASTAT ") {
+                let rest = String(lastSentCommand.dropFirst("FASTAT ".count))
+                appendLog("当前固件不支持 FASTAT，已自动回退为 TAPAT 补发")
+                send("TAPAT " + rest)
+            }
             if clean.hasPrefix("OK CLEARBONDS") {
                 clockSynced = false
             }
@@ -664,7 +669,7 @@ extension BLEController: CBPeripheralDelegate {
                 isScheduledWaiting = true
                 isAutoClicking = false
                 scheduledTargetEpochMs = pendingAtTargetEpochMs
-            } else if clean.hasPrefix("OK AUTO") || clean.hasPrefix("OK DELAY") || clean.hasPrefix("OK AUTOAT") || clean.hasPrefix("OK DUAL") || clean.hasPrefix("OK ABSEQ") || clean.hasPrefix("OK TAPAT") {
+            } else if clean.hasPrefix("OK AUTO") || clean.hasPrefix("OK DELAY") || clean.hasPrefix("OK AUTOAT") || clean.hasPrefix("OK DUAL") || clean.hasPrefix("OK ABSEQ") || clean.hasPrefix("OK TAPAT") || clean.hasPrefix("OK FASTAT") {
                 if clean.hasPrefix("OK TAPAT") {
                     // TAPAT 多次模式时状态栏保持空闲提示即可，完成后 ESP32 会发 STATE IDLE
                 } else {

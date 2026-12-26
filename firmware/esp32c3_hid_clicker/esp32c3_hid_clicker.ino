@@ -42,7 +42,7 @@
 
 #define DEVICE_NAME   "ESP32-Mouse"
 // 刷固件时由刷机脚本替换的固定长度随机名槽（10 个字符 + 结尾 NUL），不依赖 NVS，重启保持不变
-static char g_bakedBleName[12] = "Mouse-S101";
+static char g_bakedBleName[12] = "Mouse-XHBU";
 #define BOOT_PIN      9
 
 #define NUS_SERVICE_UUID "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -468,7 +468,22 @@ void handleCommand(String cmd) {
     } else {
       notifyText("ERR usage: MOVEAT x y (0~32767)");
     }
-  } else if (cmd.startsWith("TAPAT")) {
+  } else if (cmd.startsWith("FASTAT")) {
+    long ax = 0, ay = 0, times = 1, intervalMs = 120;
+    if (n >= 3 && sscanf(cmd.c_str(), "FASTAT %ld %ld", &ax, &ay) == 2) {
+      if (n >= 4) times = atol(tk[3].c_str());
+      if (n >= 5) intervalMs = atol(tk[4].c_str());
+      ax = constrain(ax, 0L, (long)ABS_MAX);
+      ay = constrain(ay, 0L, (long)ABS_MAX);
+      // 极速首按：startJob 已立即移动光标并进入 PH_WAIT_START，这里把首按时刻改为 10ms 后（原 55ms）
+      startJob(0, (uint32_t)intervalMs, (int32_t)times, true, (uint16_t)ax, (uint16_t)ay, (times > 1));
+      uint64_t tNow = localNowUs();
+      g_job.nextPressUs = tNow + 10000ULL;
+      g_job.nextActionUs = g_job.nextPressUs;
+      notifyText("OK FASTAT");
+    } else {
+      notifyText("ERR usage: FASTAT x y [times] [intervalMs]");
+    }  } else if (cmd.startsWith("TAPAT")) {
     long ax = 0, ay = 0, times = 1, intervalMs = 120;
     if (n >= 3 && sscanf(cmd.c_str(), "TAPAT %ld %ld", &ax, &ay) == 2) {
       if (n >= 4) times = atol(tk[3].c_str());
@@ -793,7 +808,7 @@ void setup() {
   delay(200);
   pinMode(BOOT_PIN, INPUT_PULLUP);
 
-  Serial.println("=== ESP32-C3 HID Clicker v2.6 启动（刷固件时随机名，重启不变） ===");
+  Serial.println("=== ESP32-C3 HID Clicker v2.6.1 启动（含FASTAT极速首按，刷固件随机名不变） ===");
 
   // 若镜像已被刷机脚本写入随机名则用随机名，否则回退默认名
   String baked = String(g_bakedBleName);

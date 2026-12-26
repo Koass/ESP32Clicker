@@ -43,6 +43,7 @@ final class LiveOCRSyncHub: ObservableObject {
     @Published var bridgeOnline: Bool = false
     @Published var syncNote: String = "开启实时屏幕直播后，配置会自动同步给后台扩展"
     @Published var manualSyncResult: String = ""
+    @Published var lastSwitchLatencyText: String = ""
     @Published var paramSavedNote: String = ""
     @Published var textSavedNote: String = ""
     @Published var keepAliveEnabled: Bool = true
@@ -65,6 +66,7 @@ final class LiveOCRSyncHub: ObservableObject {
     private let timeCalibOffsetKey = "maoyanTimeCalibOffsetMsV1"
     private var audioPlayer: AVAudioPlayer?
     private var cmdServer: LoopbackCommandServer?
+    private var fastCmdServer: FastCommandTCPServer?
     private weak var bleRef: BLEController?
     private var observerAdded = false
 
@@ -170,6 +172,15 @@ final class LiveOCRSyncHub: ObservableObject {
             }
             srv.start()
             cmdServer = srv
+        }
+        if fastCmdServer == nil {
+            let fsrv = FastCommandTCPServer { [weak self] cmd in
+                DispatchQueue.main.async {
+                    self?.handleIncomingLoopbackCommand(cmd)
+                }
+            }
+            fsrv.start(port: 18767)
+            fastCmdServer = fsrv
         }
         if !observerAdded {
             observerAdded = true
@@ -464,6 +475,7 @@ final class LiveOCRSyncHub: ObservableObject {
     }
 
     func beginParallelSession() {
+        lastSwitchLatencyText = ""
         resetParallelSession()
         parallelSessionActive = true
     }
@@ -483,10 +495,23 @@ final class LiveOCRSyncHub: ObservableObject {
             if parts.count >= 5,
                let tx = Int(parts[1]), let ty = Int(parts[2]),
                let times = Int(parts[3]), let ivMs = Int(parts[4]) {
-                bleRef?.send("TAPAT \(tx) \(ty) \(max(1, min(20, times))) \(max(50, min(2000, ivMs)))")
+                let cmdFast = "FASTAT \(tx) \(ty) \(max(1, min(20, times))) \(max(50, min(2000, ivMs)))"
+                bleRef?.send(cmdFast)
             }
-            manualSyncResult = "已切换到 OCR：A 点击已停止，后续由实时找字接管"
-            statusObj.lastAction = manualSyncResult
+
+            // 计算实测耗时：tFrameGrabUptime 是扩展拿到该帧画面的 systemUptime（同一台手机，时钟同源）
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            if parts.count >= 7, let tGrab = Double(parts[6]), let ocrMsVal = Double(parts[5]) {
+                let totalMs = max(0, (nowUptime - tGrab) * 1000.0)
+                let linkMs = max(0, totalMs - ocrMsVal)
+                let line = String(format: "切OCR实测：画面到发出停A指令 %d ms（其中OCR识别 %d ms、回环+下发 %d ms）；目标首按再约10ms", Int(totalMs.rounded()), Int(ocrMsVal.rounded()), Int(linkMs.rounded()))
+                lastSwitchLatencyText = line
+                manualSyncResult = "已切换到 OCR 并停止 A！" + line
+                statusObj.lastAction = manualSyncResult
+            } else {
+                manualSyncResult = "已切换到 OCR：A 点击已停止，后续由实时找字接管"
+                statusObj.lastAction = manualSyncResult
+            }
             return
         }
 

@@ -183,7 +183,7 @@ struct HomeMergedView: View {
         case 2:
             return "当前：纯实时找字，跳过单A，到点直接识别点击（需先开抓屏）。"
         case 3:
-            return "当前：并行点A——开始先一直点 A（含OCR识别间隙），一旦识别到目标词条件满足，立即停止 A 并切换到 OCR 实时找字接管（之后不再点 A）。需开抓屏。"
+            return "当前：并行点A极速切换——先一直点A（期间连续识别不吃0.5s间隔），命中目标立即停A并以FASTAT约10ms首按交给OCR，切换后下方显示实测毫秒数。"
         default:
             return "当前：先A后实时——定时时第一步单A预装进 ESP32 准点按下，点完自动进入实时找字（需先开抓屏）。"
         }
@@ -612,6 +612,9 @@ struct HomeMergedView: View {
             .background(Color.red).cornerRadius(8).listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
             VStack(alignment: .leading, spacing: 3) {
                 Text(hub.manualSyncResult).font(.caption).foregroundColor(.blue)
+                if !hub.lastSwitchLatencyText.isEmpty {
+                    Text(hub.lastSwitchLatencyText).font(.caption).foregroundColor(.orange)
+                }
                 Text("蓝牙回执：" + ble.lastReply).font(.caption2).foregroundColor(.purple)
                 Text(hub.statusObj.lastHit).font(.caption)
                 Text(hub.statusObj.lastAction).font(.caption).foregroundColor(.blue)

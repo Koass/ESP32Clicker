@@ -498,3 +498,155 @@ struct SavedParamPreset: Identifiable, Codable {
         return savedAt + " 保存"
     }
 }
+
+// MARK: - 常驻 TCP 极速指令通道（端口 18767，避免每次新建/关闭 TCP 连接的握手开销）
+
+final class FastCommandTCPServer {
+    private let onLine: (String) -> Void
+    private let queue = DispatchQueue(label: "app.fast.tcp.server.queue")
+    private var listener: NWListener?
+
+    private final class ConnCtx {
+        let conn: NWConnection
+        var buf = Data()
+        init(conn: NWConnection) { self.conn = conn }
+    }
+
+    init(onLine: @escaping (String) -> Void) {
+        self.onLine = onLine
+    }
+
+    func start(port: UInt16 = 18767) {
+        stop()
+        do {
+            let tcp = NWProtocolTCP.Options()
+            tcp.enableKeepalive = true
+            tcp.keepaliveIdle = 5
+            tcp.keepaliveInterval = 5
+            tcp.noDelay = true
+            let params = NWParameters(tls: nil, tcp: tcp)
+            params.allowLocalEndpointReuse = true
+            let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
+            listener = l
+            l.newConnectionHandler = { [weak self] conn in
+                self?.accept(conn)
+            }
+            l.stateUpdateHandler = { _ in }
+            l.start(queue: queue)
+        } catch {
+            listener = nil
+        }
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+    }
+
+    private func accept(_ conn: NWConnection) {
+        let ctx = ConnCtx(conn: conn)
+        conn.start(queue: queue)
+        receiveLoop(ctx)
+    }
+
+    private func receiveLoop(_ ctx: ConnCtx) {
+        ctx.conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self = self else { return }
+            if let d = data, !d.isEmpty {
+                ctx.buf.append(d)
+                while let idx = ctx.buf.firstIndex(of: 0x0A) {
+                    let lineData = ctx.buf.subdata(in: 0..<idx)
+                    ctx.buf = ctx.buf.subdata(in: (idx + 1)..<ctx.buf.count)
+                    if let line = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty {
+                        if !line.hasPrefix("__PING") {
+                            self.onLine(line)
+                        }
+                    }
+                }
+            }
+            if isComplete || error != nil {
+                ctx.conn.cancel()
+                return
+            }
+            self.receiveLoop(ctx)
+        }
+    }
+}
+
+final class FastCommandTCPClient {
+    private let queue = DispatchQueue(label: "ext.fast.tcp.client.queue")
+    private let port: UInt16
+    private var conn: NWConnection?
+    private var ready = false
+    private var pingTimer: DispatchSourceTimer?
+
+    init(port: UInt16 = 18767) {
+        self.port = port
+    }
+
+    func start() {
+        queue.async { [weak self] in self?.connectIfNeeded() }
+    }
+
+    private func connectIfNeeded() {
+        if conn != nil { return }
+        let tcp = NWProtocolTCP.Options()
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 5
+        tcp.keepaliveInterval = 5
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
+        let ep = NWEndpoint.hostPort(host: NWEndpoint.Host("127.0.0.1"), port: NWEndpoint.Port(rawValue: port)!)
+        let c = NWConnection(to: ep, using: params)
+        conn = c
+        ready = false
+        c.stateUpdateHandler = { [weak self] st in
+            guard let self = self else { return }
+            switch st {
+            case .ready:
+                self.ready = true
+            case .failed, .cancelled:
+                self.ready = false
+                self.conn = nil
+                self.queue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    self?.connectIfNeeded()
+                }
+            default:
+                break
+            }
+        }
+        c.start(queue: queue)
+        ensurePingTimer()
+    }
+
+    private func ensurePingTimer() {
+        guard pingTimer == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 4.0, repeating: 4.0)
+        t.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            if self.ready, let c = self.conn {
+                c.send(content: Data("__PING\n".utf8), completion: .contentProcessed { _ in })
+            }
+        }
+        t.resume()
+        pingTimer = t
+    }
+
+    /// 若常驻连接已就绪则立即写入并返回 true；未就绪返回 false（由调用方走原 HTTP 兜底）并后台触发连接。
+    func trySend(_ line: String) -> Bool {
+        return queue.sync { () -> Bool in
+            if !ready {
+                connectIfNeeded()
+                return false
+            }
+            guard let c = conn else {
+                connectIfNeeded()
+                return false
+            }
+            guard let data = (line + "\n").data(using: .utf8) else { return false }
+            c.send(content: data, completion: .contentProcessed { _ in })
+            return true
+        }
+    }
+}

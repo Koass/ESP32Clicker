@@ -29,6 +29,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private let frameLock = NSLock()
 
     private var ciContext: CIContext?
+    private let fastCmdClient = FastCommandTCPClient(port: 18767)
     private var httpServer: LoopbackHTTPServer?
     private var mainBridgeOK = false
     private var bridgeDetailText = "正在连接主 App 指令接收通道..."
@@ -56,6 +57,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         )
         httpServer = server
         server.start()
+        fastCmdClient.start()
 
         ocrQueue.async { [weak self] in
             guard let self = self else { return }
@@ -173,6 +175,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     // 扩展只抓屏和判断，所有 ESP32 指令通过回环交给主 App 的同一蓝牙通道发出
     private func forwardCommandToApp(_ cmd: String, reason: String) {
+        // 优先走常驻 TCP 极速通道（省去每次 TCP 连接握手与关闭开销），未就绪时自动走原 HTTP 兜底
+        if fastCmdClient.trySend(cmd) {
+            mainBridgeOK = true
+            status.bleReady = true
+            bridgeDetailText = "常驻极速通道在线（已交主 App 发送蓝牙）"
+            status.bleDetail = bridgeDetailText
+            status.lastSentCmd = "已交主 App 发送: " + cmd
+            return
+        }
         guard let body = cmd.data(using: .utf8) else { return }
         LoopbackHTTPClient.request(method: "POST", port: 18766, path: "/cmd", body: body) { [weak self] resp in
             let delivered = (resp != nil)
@@ -197,7 +208,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
         frameLock.lock()
         lastFrameTimestamp = Date().timeIntervalSince1970
         let nowTs = lastFrameTimestamp
-        if isProcessingFrame || (nowTs - lastFrameTime) < 0.15 {
+        let grabUptime = ProcessInfo.processInfo.systemUptime
+        let parallelWait = config.effectiveParallelMode && !parallelSwitchedToOCR && config.autoClick
+        let frameMinGap: TimeInterval = parallelWait ? 0.02 : 0.15
+        if isProcessingFrame || (nowTs - lastFrameTime) < frameMinGap {
             frameLock.unlock()
             return
         }
@@ -224,19 +238,19 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
             guard let image = cg else { resetBusy(); return }
             ocrQueue.async { [weak self] in
-                self?.runOCR(image: image)
+                self?.runOCR(image: image, grabUptime: grabUptime)
             }
         }
     }
 
-    private func runOCR(image: CGImage) {
+    private func runOCR(image: CGImage, grabUptime: TimeInterval) {
         defer { resetBusy() }
         autoreleasepool {
-            _runOCR(image: image, nowTs: Date().timeIntervalSince1970)
+            _runOCR(image: image, nowTs: Date().timeIntervalSince1970, grabUptime: grabUptime)
         }
     }
 
-    private func _runOCR(image: CGImage, nowTs: TimeInterval) {
+    private func _runOCR(image: CGImage, nowTs: TimeInterval, grabUptime: TimeInterval) {
         let currentConfig = config
         let earlyNowMs = nowTs * 1000.0
         status.autoClickEffective = currentConfig.autoClick
@@ -256,7 +270,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
-        if (nowTs - lastAnalyzedTime) < max(0.2, currentConfig.intervalSec) { return }
+        let parallelPreSwitch = currentConfig.effectiveParallelMode && !parallelSwitchedToOCR && currentConfig.autoClick
+        // 并行点A等待切换期间：取消额外 OCR 空闲节流，上一帧识别完立刻识别最新帧（帧处理互斥锁保证不重叠）
+        let ocrMinGap: TimeInterval = parallelPreSwitch ? 0.02 : max(0.2, currentConfig.intervalSec)
+        if (nowTs - lastAnalyzedTime) < ocrMinGap { return }
         lastAnalyzedTime = nowTs
 
         let request = VNRecognizeTextRequest()
@@ -266,6 +283,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         request.minimumTextHeight = 0.008
 
         let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
+        let ocrStartUptime = ProcessInfo.processInfo.systemUptime
         do {
             try handler.perform([request])
         } catch {
@@ -275,6 +293,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         struct HitItem { let raw: String; let norm: String; let x: Double; let y: Double }
         var items: [HitItem] = []
+        let ocrComputeMs = (ProcessInfo.processInfo.systemUptime - ocrStartUptime) * 1000.0
         for obs in (request.results ?? []) {
             guard let top = obs.topCandidates(1).first else { continue }
             let bb = obs.boundingBox
@@ -385,14 +404,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 let yRaw = Int((min(100, max(0, ay)) / 100.0 * 32767.0).rounded())
                 let times = max(1, min(20, currentConfig.clickTimes))
                 let interval = max(50, min(2000, currentConfig.clickIntervalMs))
-                forwardCommandToApp("PARA_SWITCH_OCR \(xRaw) \(yRaw) \(times) \(interval)", reason: "切到OCR停止A并点目标")
+                let ocrMsInt = Int(ocrComputeMs.rounded())
+                let tGrabStr = String(format: "%.4f", grabUptime)
+                forwardCommandToApp("PARA_SWITCH_OCR \(xRaw) \(yRaw) \(times) \(interval) \(ocrMsInt) \(tGrabStr)", reason: "切到OCR停止A并点目标")
                 lastAnyClickTime = nowTs
                 status.lastAction = "已切换 OCR：单 A 已停止点击，接下来由实时找字接管（不再回到 A）"
                 return
             }
 
             status.lastHit = matchedTrig != nil ? "持续点 A 中（当前有触发词「\(matchedTrig!)」，未切换）" : "持续点 A 中（等待目标词出现以切换到 OCR）"
-            status.lastAction = "点 A 保持进行中（含 OCR 识别间隙），命中目标条件后自动停 A 交给 OCR"
+            status.lastAction = "点 A 持续进行中（已开启极速连续识别），命中目标条件立即停 A 交给 OCR"
             return
         }
 
