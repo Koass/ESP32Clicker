@@ -47,6 +47,10 @@ struct HomeMergedView: View {
     @State private var scanSecText: String = "0.5"
     @State private var holdMsText: String = "200"
     @State private var tapTimesText: String = "2"
+    @State private var trigTimesText: String = "1"
+    @State private var trigIvMsText: String = "120"
+    @State private var trigGapText: String = "0"
+    @State private var trigScanSecText: String = "0.5"
     @State private var showAlert = false
 
     private var earlyMsClamped: Int64 {
@@ -124,6 +128,10 @@ struct HomeMergedView: View {
         hub.config.cooldownSec = 0
         hub.config.clickIntervalMs = intFrom(holdMsText, fallback: 200, minV: 50, maxV: 2000)
         hub.config.clickTimes = intFrom(tapTimesText, fallback: 2, minV: 1, maxV: 20)
+        hub.config.trigClickTimes = intFrom(trigTimesText, fallback: 1, minV: 1, maxV: 20)
+        hub.config.trigClickIntervalMs = intFrom(trigIvMsText, fallback: 120, minV: 50, maxV: 2000)
+        hub.config.trigGapSec = max(0, min(60, doubleFrom(trigGapText, fallback: 0, minV: 0, maxV: 60)))
+        hub.config.trigIntervalSec = max(0.2, min(10, doubleFrom(trigScanSecText, fallback: 0.5, minV: 0.2, maxV: 10)))
     }
 
     private func applyParams(_ p: ClickParamsOnly) {
@@ -139,6 +147,10 @@ struct HomeMergedView: View {
         scanSecText = fmtNum(p.intervalSec)
         holdMsText = String(p.clickIntervalMs)
         tapTimesText = String(p.clickTimes)
+        trigTimesText = String(p.trigClickTimes ?? 1)
+        trigIvMsText = String(p.trigClickIntervalMs ?? 120)
+        trigGapText = fmtNum(p.trigGapSec ?? 0)
+        trigScanSecText = fmtNum(p.trigIntervalSec ?? 0.5)
         hub.config.tapTriggerOnRefresh = p.tapTrigger
         collectParams()
         hub.pushNow()
@@ -149,7 +161,8 @@ struct HomeMergedView: View {
             preAX: 85, preAY: 92, preAIntervalMs: 120, preACount: 35,
             triggerX: 50, triggerY: 62, actionX: 85, actionY: 92,
             globalClickGapSec: 0, intervalSec: 0.5,
-            clickIntervalMs: 200, clickTimes: 2, tapTrigger: true
+            clickIntervalMs: 200, clickTimes: 2, tapTrigger: true,
+            trigClickTimes: 1, trigClickIntervalMs: 120, trigGapSec: 0, trigIntervalSec: 0.5
         )
         applyParams(def)
         hub.paramSavedNote = "已恢复默认参数（触发坐标 50,62），需要保存请点「保存参数」"
@@ -362,6 +375,10 @@ struct HomeMergedView: View {
             scanSecText = fmtNum(hub.config.intervalSec)
             holdMsText = String(hub.config.clickIntervalMs)
             tapTimesText = String(hub.config.clickTimes)
+            trigTimesText = String(hub.config.effectiveTrigClickTimes)
+            trigIvMsText = String(hub.config.effectiveTrigClickIntervalMs)
+            trigGapText = fmtNum(hub.config.effectiveTrigGapSec)
+            trigScanSecText = fmtNum(hub.config.effectiveTrigIntervalSec)
         }
     }
 
@@ -499,16 +516,24 @@ struct HomeMergedView: View {
                 paramRow("单A 坐标 Y", $ayText, unit: "%", hint: "92")
                 paramRow("单A 点击间隔", $aIvText, unit: "ms", hint: "120", isDecimal: false)
                 paramRow("单A 次数(0无限)", $preCountText, unit: "次", hint: "35", isDecimal: false)
+            }
+            Text("— 触发词独立参数（有触发词时生效）—").font(.caption2).foregroundColor(.orange)
+            Group {
                 paramRow("触发词坐标 X", $trigXText, unit: "%", hint: "50")
                 paramRow("触发词坐标 Y", $trigYText, unit: "%", hint: "62")
+                paramRow("触发词连点数", $trigTimesText, unit: "下", hint: "1", isDecimal: false)
+                paramRow("触发词单下间隔", $trigIvMsText, unit: "ms", hint: "120", isDecimal: false)
+                paramRow("触发词两次最小间隔", $trigGapText, unit: "秒", hint: "0")
+                paramRow("触发词在屏识别间隔", $trigScanSecText, unit: "秒", hint: "0.5")
             }
+            Text("— 目标词参数（触发词消失后生效）—").font(.caption2).foregroundColor(.blue)
             Group {
                 paramRow("目标词坐标 X", $actXText, unit: "%", hint: "85")
                 paramRow("目标词坐标 Y", $actYText, unit: "%", hint: "92")
-                paramRow("两次点击最小间隔", $gapSecText, unit: "秒", hint: "0")
-                paramRow("抓屏识别间隔", $scanSecText, unit: "秒", hint: "0.5")
-                paramRow("每次命中单下间隔", $holdMsText, unit: "ms", hint: "200", isDecimal: false)
-                paramRow("每次命中连点数", $tapTimesText, unit: "下", hint: "2", isDecimal: false)
+                paramRow("目标词连点数", $tapTimesText, unit: "下", hint: "2", isDecimal: false)
+                paramRow("目标词单下间隔", $holdMsText, unit: "ms", hint: "200", isDecimal: false)
+                paramRow("目标词两次最小间隔", $gapSecText, unit: "秒", hint: "0")
+                paramRow("无触发词识别间隔", $scanSecText, unit: "秒", hint: "0.5")
             }
             Toggle("有触发词时点触发坐标（不勾则只等不点）", isOn: Binding(get: { hub.config.tapTriggerOnRefresh ?? true }, set: { hub.config.tapTriggerOnRefresh = $0 })).font(.caption2)
             HStack(spacing: 8) {

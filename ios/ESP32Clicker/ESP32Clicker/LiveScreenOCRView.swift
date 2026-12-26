@@ -98,6 +98,10 @@ final class LiveOCRSyncHub: ObservableObject {
             config.globalClickGapSec = p.globalClickGapSec; config.intervalSec = p.intervalSec
             config.clickIntervalMs = p.clickIntervalMs; config.clickTimes = p.clickTimes
             config.tapTriggerOnRefresh = p.tapTrigger
+            config.trigClickTimes = p.trigClickTimes
+            config.trigClickIntervalMs = p.trigClickIntervalMs
+            config.trigGapSec = p.trigGapSec
+            config.trigIntervalSec = p.trigIntervalSec
         } else {
             // 首次使用按用户指定默认参数初始化
             config.preAX = 85; config.preAY = 92
@@ -599,7 +603,11 @@ final class LiveOCRSyncHub: ObservableObject {
             actionX: config.effectiveActionX, actionY: config.effectiveActionY,
             globalClickGapSec: config.globalClickGapSec ?? 0, intervalSec: config.intervalSec,
             clickIntervalMs: config.clickIntervalMs, clickTimes: config.clickTimes,
-            tapTrigger: config.effectiveTapTriggerOnRefresh
+            tapTrigger: config.effectiveTapTriggerOnRefresh,
+            trigClickTimes: config.effectiveTrigClickTimes,
+            trigClickIntervalMs: config.effectiveTrigClickIntervalMs,
+            trigGapSec: config.effectiveTrigGapSec,
+            trigIntervalSec: config.effectiveTrigIntervalSec
         )
     }
 

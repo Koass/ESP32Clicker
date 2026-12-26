@@ -14,6 +14,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var status = LiveOCRStatus()
     private var perKeywordLastHit: [String: TimeInterval] = [:]
     private var lastAnyClickTime: TimeInterval = 0
+    private var lastTrigClickTime: TimeInterval = 0     // 触发词上次点击时间（独立于目标词计时）
+    private var lastTargetClickTime: TimeInterval = 0   // 目标词上次点击时间
+    private var lastFrameHadTrigger: Bool = false        // 上一帧是否识别到触发词（决定下一次抓屏识别间隔）
     private var lastAnalyzedTime: TimeInterval = 0
 
     private var currentArmRequestId: Int = 0
@@ -272,7 +275,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         let parallelPreSwitch = currentConfig.effectiveParallelMode && !parallelSwitchedToOCR && currentConfig.autoClick
         // 并行点A等待切换期间：取消额外 OCR 空闲节流，上一帧识别完立刻识别最新帧（帧处理互斥锁保证不重叠）
-        let ocrMinGap: TimeInterval = parallelPreSwitch ? 0.02 : max(0.2, currentConfig.intervalSec)
+        let baseScanSec = lastFrameHadTrigger ? currentConfig.effectiveTrigIntervalSec : currentConfig.intervalSec
+        let ocrMinGap: TimeInterval = parallelPreSwitch ? 0.02 : max(0.2, baseScanSec)
         if (nowTs - lastAnalyzedTime) < ocrMinGap { return }
         lastAnalyzedTime = nowTs
 
@@ -320,6 +324,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 break
             }
         }
+
+        lastFrameHadTrigger = (matchedTrig != nil)
 
         var extraBlock: String? = nil
         for bw in currentConfig.blockKeywordList {
@@ -370,13 +376,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             return
         }
 
-        // 两次点击最小间隔（默认 0 秒不限制）
-        let minGap = currentConfig.effectiveGlobalClickGapSec
-        if minGap > 0 && nowTs - lastAnyClickTime < minGap {
-            let remain = max(0.05, minGap - (nowTs - lastAnyClickTime))
-            status.lastAction = String(format: "点击间隔中（还需 %.2f 秒）", remain)
-            return
-        }
+        // 触发词与目标词的最小点击间隔已完全分开计时（互不影响、互不拖累）
 
         // 并行点A（切到OCR即停A）：A 在 ESP32 持续一直点（含 OCR 识别间隙）；一旦无触发词且命中目标条件，立即停止 A 并切换到纯 OCR 实时找字
         if currentConfig.effectiveParallelMode && !parallelSwitchedToOCR {
@@ -408,6 +408,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 let tGrabStr = String(format: "%.4f", grabUptime)
                 forwardCommandToApp("PARA_SWITCH_OCR \(xRaw) \(yRaw) \(times) \(interval) \(ocrMsInt) \(tGrabStr)", reason: "切到OCR停止A并点目标")
                 lastAnyClickTime = nowTs
+                lastTargetClickTime = nowTs
                 status.lastAction = "已切换 OCR：单 A 已停止点击，接下来由实时找字接管（不再回到 A）"
                 return
             }
@@ -423,15 +424,22 @@ final class SampleHandler: RPBroadcastSampleHandler {
             if !currentConfig.effectiveTapTriggerOnRefresh {
                 status.lastAction = "有触发词「\(mt)」→ 按设置只等待不点，等它消失"
             } else {
+                let trigGap = currentConfig.effectiveTrigGapSec
+                if trigGap > 0 && nowTs - lastTrigClickTime < trigGap {
+                    let remain = max(0.05, trigGap - (nowTs - lastTrigClickTime))
+                    status.lastAction = String(format: "触发词点击间隔中（还需 %.2f 秒）", remain)
+                    return
+                }
                 let tx = currentConfig.effectiveTriggerX
                 let ty = currentConfig.effectiveTriggerY
                 let xRaw = Int((min(100, max(0, tx)) / 100.0 * 32767.0).rounded())
                 let yRaw = Int((min(100, max(0, ty)) / 100.0 * 32767.0).rounded())
-                let times = max(1, min(20, currentConfig.clickTimes))
-                let interval = max(50, min(2000, currentConfig.clickIntervalMs))
+                let times = currentConfig.effectiveTrigClickTimes
+                let interval = currentConfig.effectiveTrigClickIntervalMs
                 forwardCommandToApp("TAPAT \(xRaw) \(yRaw) \(times) \(interval)", reason: "点触发位置")
+                lastTrigClickTime = nowTs
                 lastAnyClickTime = nowTs
-                status.lastAction = "有触发词 → 点触发坐标 (\(xRaw),\(yRaw)) x\(times)，不点目标"
+                status.lastAction = "有触发词 → 点触发坐标 (\(xRaw),\(yRaw)) x\(times) 间隔\(interval)ms，不点目标"
             }
             return
         }
@@ -467,6 +475,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     private func clickTargetPosition(_ currentConfig: LiveOCRConfig, matchedWord: String? = nil) {
+        let tGap = currentConfig.effectiveGlobalClickGapSec
+        let nowT = nowTsSafe()
+        if tGap > 0 && nowT - lastTargetClickTime < tGap {
+            let remain = max(0.05, tGap - (nowT - lastTargetClickTime))
+            status.lastAction = String(format: "目标词点击间隔中（还需 %.2f 秒）", remain)
+            return
+        }
+        lastTargetClickTime = nowT
         let ax = currentConfig.effectiveActionX
         let ay = currentConfig.effectiveActionY
         let xRaw = Int((min(100, max(0, ax)) / 100.0 * 32767.0).rounded())
@@ -474,7 +490,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let times = max(1, min(20, currentConfig.clickTimes))
         let interval = max(50, min(2000, currentConfig.clickIntervalMs))
         forwardCommandToApp("TAPAT \(xRaw) \(yRaw) \(times) \(interval)", reason: "点目标位置")
-        lastAnyClickTime = nowTsSafe()
+        lastAnyClickTime = nowT
         if let mw = matchedWord {
             status.lastHit = "刷新没了，识别到目标词「\(mw)」"
         } else {
