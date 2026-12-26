@@ -182,7 +182,7 @@ struct HomeMergedView: View {
         case 2:
             return "当前：纯实时找字，跳过单A，到点直接识别点击（需先开抓屏）。"
         case 3:
-            return "当前：并行点A——A 在板子上一直点不停（含OCR识别间隙），OCR 并行识别屏幕，命中条件时去插点目标坐标、点完自动接着点 A。需开抓屏。"
+            return "当前：并行点A——开始先一直点 A（含OCR识别间隙），一旦识别到目标词条件满足，立即停止 A 并切换到 OCR 实时找字接管（之后不再点 A）。需开抓屏。"
         default:
             return "当前：先A后实时——定时时第一步单A预装进 ESP32 准点按下，点完自动进入实时找字（需先开抓屏）。"
         }
@@ -230,7 +230,7 @@ struct HomeMergedView: View {
                     hub.config.preAEnabled = false
                     hub.beginParallelSession()
                     hub.armLiveNow(mode: 2, delaySec: 0, targetActualMs: armLocalTargetMs, burstCmd: nil, burstEnabled: false)
-                    hub.manualSyncResult = "并行点A已预装：到点 ESP32 一直点 A，识别命中自动插点后继续点 A"
+                    hub.manualSyncResult = "已预装：到点先一直点 A，OCR 命中目标后自动停 A 并切换 OCR"
                     return
                 }
             }
@@ -240,7 +240,7 @@ struct HomeMergedView: View {
             hub.config.parallelMode = true
             hub.config.preAEnabled = false
             hub.armLiveNow(mode: 0, delaySec: 0, targetActualMs: armLocalTargetMs, burstCmd: nil, burstEnabled: false)
-            hub.manualSyncResult = "并行点A已开始：A 一直在点，OCR 命中自动插点后继续点 A"
+            hub.manualSyncResult = "已开始：先一直点 A（含识别间隙），命中目标后自动停 A 切到 OCR"
         } else if execMode == 1 {
             let cnt = intFrom(preCountText, fallback: 35, minV: 0, maxV: 100000)
             let iv = intFrom(aIvText, fallback: 120, minV: 30, maxV: 10000)

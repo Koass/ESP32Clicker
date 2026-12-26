@@ -351,8 +351,28 @@ final class LiveOCRSyncHub: ObservableObject {
         parallelSessionActive = true
     }
 
-    /// 处理扩展经 18766 发来的指令：并行模式组合指令 PARA_TAPAT 会「暂停A→点指定坐标→自动恢复点A」，其余指令原样转发蓝牙
+    /// 处理扩展经 18766 发来的指令：PARA_SWITCH_OCR 会「彻底停止 A 点击并切到 OCR 接管」，PARA_TAPAT 插点后恢复 A，其余指令原样转发蓝牙
     private func handleIncomingLoopbackCommand(_ cmd: String) {
+        if cmd.hasPrefix("PARA_SWITCH_OCR ") {
+            guard parallelSessionActive else { return }
+            // 立即关闭并行 A 会话并取消任何待恢复任务，确保 A 永久停止
+            parallelSessionActive = false
+            parallelTapBusy = false
+            parallelResumeWorkItem?.cancel()
+            parallelResumeWorkItem = nil
+
+            let parts = cmd.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+            bleRef?.stopAutoClick() // 立即下发 STOP 停掉板上无限点 A 循环
+            if parts.count >= 5,
+               let tx = Int(parts[1]), let ty = Int(parts[2]),
+               let times = Int(parts[3]), let ivMs = Int(parts[4]) {
+                bleRef?.send("TAPAT \(tx) \(ty) \(max(1, min(20, times))) \(max(50, min(2000, ivMs)))")
+            }
+            manualSyncResult = "已切换到 OCR：A 点击已停止，后续由实时找字接管"
+            statusObj.lastAction = manualSyncResult
+            return
+        }
+
         guard cmd.hasPrefix("PARA_TAPAT ") else {
             bleRef?.send(cmd)
             return
