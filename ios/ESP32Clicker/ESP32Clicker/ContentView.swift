@@ -612,7 +612,7 @@ struct HomeMergedView: View {
         } header: {
             Button(action: { self.section4Expanded.toggle() }) {
                 HStack(spacing: 6) {
-                    Text("4. 点击参数（" + (section4Expanded ? "展开中，点此收起" : "已收起，点这里展开")) )
+                    Text(section4HeaderTitle)
                         .font(.subheadline)
                         .foregroundColor(.primary)
                     Spacer()
@@ -622,6 +622,10 @@ struct HomeMergedView: View {
                 }
             }.buttonStyle(.plain)
         }
+    }
+
+    private var section4HeaderTitle: String {
+        section4Expanded ? "4. 点击参数（展开中，点此收起）" : "4. 点击参数（已收起，点这里展开）"
     }
 
     private func section4CollapsedSummary() -> String {
