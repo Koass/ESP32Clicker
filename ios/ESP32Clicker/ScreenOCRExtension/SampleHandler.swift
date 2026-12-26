@@ -428,6 +428,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
             if !currentConfig.effectiveTapTriggerOnRefresh {
                 status.lastAction = "有触发词「\(mt)」→ 按设置只等待不点，等它消失"
             } else {
+                // 上一轮触发动作还在板端执行时：只高频盯屏等它消失，不重发触发指令打断自己的动作序列
+                if nowTs < triggerBurstEndTime {
+                    status.lastAction = "触发动作执行中：正在高频盯屏，触发词一消失立即打断并切目标"
+                    return
+                }
                 let trigGap = currentConfig.effectiveTrigGapSec
                 if trigGap > 0 && nowTs - lastTrigClickTime < trigGap {
                     let remain = max(0.05, trigGap - (nowTs - lastTrigClickTime))
