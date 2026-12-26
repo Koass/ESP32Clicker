@@ -33,6 +33,7 @@ struct HomeMergedView: View {
     @State private var showWordsList = false
     @State private var showParamsList = false
     @State private var presetNameText: String = "iphone13"
+    @AppStorage("homeSection4Expanded") private var section4Expanded: Bool = false
 
     // 点击参数（只属于「保存参数 / 读取参数」，一行一个参数）
     @State private var axText: String = "85"
@@ -47,8 +48,8 @@ struct HomeMergedView: View {
     @State private var scanSecText: String = "0.5"
     @State private var holdMsText: String = "200"
     @State private var tapTimesText: String = "2"
-    @State private var trigTimesText: String = "1"
-    @State private var trigIvMsText: String = "120"
+    @State private var trigTimesText: String = "5"
+    @State private var trigIvMsText: String = "100"
     @State private var trigGapText: String = "0"
     @State private var trigScanSecText: String = "0.5"
     @State private var showAlert = false
@@ -128,8 +129,8 @@ struct HomeMergedView: View {
         hub.config.cooldownSec = 0
         hub.config.clickIntervalMs = intFrom(holdMsText, fallback: 200, minV: 50, maxV: 2000)
         hub.config.clickTimes = intFrom(tapTimesText, fallback: 2, minV: 1, maxV: 20)
-        hub.config.trigClickTimes = intFrom(trigTimesText, fallback: 1, minV: 1, maxV: 20)
-        hub.config.trigClickIntervalMs = intFrom(trigIvMsText, fallback: 120, minV: 50, maxV: 2000)
+        hub.config.trigClickTimes = intFrom(trigTimesText, fallback: 5, minV: 1, maxV: 20)
+        hub.config.trigClickIntervalMs = intFrom(trigIvMsText, fallback: 100, minV: 50, maxV: 2000)
         hub.config.trigGapSec = max(0, min(60, doubleFrom(trigGapText, fallback: 0, minV: 0, maxV: 60)))
         hub.config.trigIntervalSec = max(0.2, min(10, doubleFrom(trigScanSecText, fallback: 0.5, minV: 0.2, maxV: 10)))
     }
@@ -147,8 +148,8 @@ struct HomeMergedView: View {
         scanSecText = fmtNum(p.intervalSec)
         holdMsText = String(p.clickIntervalMs)
         tapTimesText = String(p.clickTimes)
-        trigTimesText = String(p.trigClickTimes ?? 1)
-        trigIvMsText = String(p.trigClickIntervalMs ?? 120)
+        trigTimesText = String(p.trigClickTimes ?? 5)
+        trigIvMsText = String(p.trigClickIntervalMs ?? 100)
         trigGapText = fmtNum(p.trigGapSec ?? 0)
         trigScanSecText = fmtNum(p.trigIntervalSec ?? 0.5)
         hub.config.tapTriggerOnRefresh = p.tapTrigger
@@ -162,7 +163,7 @@ struct HomeMergedView: View {
             triggerX: 50, triggerY: 62, actionX: 85, actionY: 92,
             globalClickGapSec: 0, intervalSec: 0.5,
             clickIntervalMs: 200, clickTimes: 2, tapTrigger: true,
-            trigClickTimes: 1, trigClickIntervalMs: 120, trigGapSec: 0, trigIntervalSec: 0.5
+            trigClickTimes: 5, trigClickIntervalMs: 100, trigGapSec: 0, trigIntervalSec: 0.5
         )
         applyParams(def)
         hub.paramSavedNote = "已恢复默认参数（触发坐标 50,62），需要保存请点「保存参数」"
@@ -510,92 +511,123 @@ struct HomeMergedView: View {
 
     @ViewBuilder
     private var sectionParams: some View {
-        Section(header: Text("4. 点击参数（每一行一个参数）")) {
-            Group {
-                paramRow("单A 坐标 X", $axText, unit: "%", hint: "85")
-                paramRow("单A 坐标 Y", $ayText, unit: "%", hint: "92")
-                paramRow("单A 点击间隔", $aIvText, unit: "ms", hint: "120", isDecimal: false)
-                paramRow("单A 次数(0无限)", $preCountText, unit: "次", hint: "35", isDecimal: false)
-            }
-            Text("— 触发词独立参数（有触发词时生效）—").font(.caption2).foregroundColor(.orange)
-            Group {
-                paramRow("触发词坐标 X", $trigXText, unit: "%", hint: "50")
-                paramRow("触发词坐标 Y", $trigYText, unit: "%", hint: "62")
-                paramRow("触发词连点数", $trigTimesText, unit: "下", hint: "1", isDecimal: false)
-                paramRow("触发词单下间隔", $trigIvMsText, unit: "ms", hint: "120", isDecimal: false)
-                paramRow("触发词两次最小间隔", $trigGapText, unit: "秒", hint: "0")
-                paramRow("触发词在屏识别间隔", $trigScanSecText, unit: "秒", hint: "0.5")
-            }
-            Text("— 目标词参数（触发词消失后生效）—").font(.caption2).foregroundColor(.blue)
-            Group {
-                paramRow("目标词坐标 X", $actXText, unit: "%", hint: "85")
-                paramRow("目标词坐标 Y", $actYText, unit: "%", hint: "92")
-                paramRow("目标词连点数", $tapTimesText, unit: "下", hint: "2", isDecimal: false)
-                paramRow("目标词单下间隔", $holdMsText, unit: "ms", hint: "200", isDecimal: false)
-                paramRow("目标词两次最小间隔", $gapSecText, unit: "秒", hint: "0")
-                paramRow("无触发词识别间隔", $scanSecText, unit: "秒", hint: "0.5")
-            }
-            Toggle("有触发词时点触发坐标（不勾则只等不点）", isOn: Binding(get: { hub.config.tapTriggerOnRefresh ?? true }, set: { hub.config.tapTriggerOnRefresh = $0 })).font(.caption2)
-            HStack(spacing: 8) {
-                Button("保存参数") {
-                    collectParams()
-                    hub.saveClickParamsOnly()
-                }.font(.caption).buttonStyle(.bordered)
-                Button("读取参数") { readSavedParams() }.font(.caption).buttonStyle(.bordered)
-                Button("恢复默认") { applyDefaultParams() }.font(.caption).buttonStyle(.bordered)
-                Spacer()
-            }
-            HStack(spacing: 8) {
-                TextField("方案名字", text: $presetNameText)
-                    .font(.caption)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(minWidth: 80, maxWidth: 120)
-                Button("把当前参数存为此名字") {
-                    self.collectParams()
-                    if self.hub.saveNamedParamPreset(named: self.presetNameText) {
-                        self.hub.hideKeyboard()
+        Section {
+            if section4Expanded {
+                Group {
+
+                    Group {
+                        paramRow("单A 坐标 X", $axText, unit: "%", hint: "85")
+                        paramRow("单A 坐标 Y", $ayText, unit: "%", hint: "92")
+                        paramRow("单A 点击间隔", $aIvText, unit: "ms", hint: "120", isDecimal: false)
+                        paramRow("单A 次数(0无限)", $preCountText, unit: "次", hint: "35", isDecimal: false)
                     }
-                }.font(.caption).buttonStyle(.borderedProminent)
-                Spacer()
-            }
-            if !self.namedParamPresets.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(self.namedParamPresets) { item in
-                            Button(action: {
-                                self.presetNameText = item.name ?? ""
-                                self.applyParams(item.params)
-                                hub.paramSavedNote = "已一键读取参数方案「" + (item.name ?? item.savedAt) + "」"
-                            }) {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "bolt.fill").font(.caption2)
-                                    Text(item.name ?? item.savedAt).font(.caption)
-                                }.padding(.horizontal, 8).padding(.vertical, 4)
-                            }.buttonStyle(.borderedProminent).tint(.blue)
+                    Text("— 触发词独立参数（有触发词时生效）—").font(.caption2).foregroundColor(.orange)
+                    Group {
+                        paramRow("触发词坐标 X", $trigXText, unit: "%", hint: "50")
+                        paramRow("触发词坐标 Y", $trigYText, unit: "%", hint: "62")
+                        paramRow("触发词连点数", $trigTimesText, unit: "下", hint: "5", isDecimal: false)
+                        paramRow("触发词单下间隔", $trigIvMsText, unit: "ms", hint: "100", isDecimal: false)
+                        paramRow("触发词两次最小间隔", $trigGapText, unit: "秒", hint: "0")
+                        paramRow("触发词在屏识别间隔", $trigScanSecText, unit: "秒", hint: "0.5")
+                    }
+                    Text("— 目标词参数（触发词消失后生效）—").font(.caption2).foregroundColor(.blue)
+                    Group {
+                        paramRow("目标词坐标 X", $actXText, unit: "%", hint: "85")
+                        paramRow("目标词坐标 Y", $actYText, unit: "%", hint: "92")
+                        paramRow("目标词连点数", $tapTimesText, unit: "下", hint: "2", isDecimal: false)
+                        paramRow("目标词单下间隔", $holdMsText, unit: "ms", hint: "200", isDecimal: false)
+                        paramRow("目标词两次最小间隔", $gapSecText, unit: "秒", hint: "0")
+                        paramRow("无触发词识别间隔", $scanSecText, unit: "秒", hint: "0.5")
+                    }
+    
+                }
+                Group {
+                Toggle("有触发词时点触发坐标（不勾则只等不点）", isOn: Binding(get: { hub.config.tapTriggerOnRefresh ?? true }, set: { hub.config.tapTriggerOnRefresh = $0 })).font(.caption2)
+                    HStack(spacing: 8) {
+                        Button("保存参数") {
+                            collectParams()
+                            hub.saveClickParamsOnly()
+                        }.font(.caption).buttonStyle(.bordered)
+                        Button("读取参数") { readSavedParams() }.font(.caption).buttonStyle(.bordered)
+                        Button("恢复默认") { applyDefaultParams() }.font(.caption).buttonStyle(.bordered)
+                        Spacer()
+                    }
+                    HStack(spacing: 8) {
+                        TextField("方案名字", text: $presetNameText)
+                            .font(.caption)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(minWidth: 80, maxWidth: 120)
+                        Button("把当前参数存为此名字") {
+                            self.collectParams()
+                            if self.hub.saveNamedParamPreset(named: self.presetNameText) {
+                                self.hub.hideKeyboard()
+                            }
+                        }.font(.caption).buttonStyle(.borderedProminent)
+                        Spacer()
+                    }
+                    if !self.namedParamPresets.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(self.namedParamPresets) { item in
+                                    Button(action: {
+                                        self.presetNameText = item.name ?? ""
+                                        self.applyParams(item.params)
+                                        hub.paramSavedNote = "已一键读取参数方案「" + (item.name ?? item.savedAt) + "」"
+                                    }) {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "bolt.fill").font(.caption2)
+                                            Text(item.name ?? item.savedAt).font(.caption)
+                                        }.padding(.horizontal, 8).padding(.vertical, 4)
+                                    }.buttonStyle(.borderedProminent).tint(.blue)
+                                }
+                            }
+                        }
+                    }
+                    Text(hub.paramSavedNote).font(.caption2).foregroundColor(.green)
+                    DisclosureGroup("已保存的参数方案 (\(hub.savedParamPresets.count))", isExpanded: $showParamsList) {
+                        ForEach(hub.savedParamPresets) { item in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.displayTitle).font(.caption).fontWeight(.semibold)
+                                Text(item.savedAt + " 保存").font(.caption2).foregroundColor(.secondary)
+                                Text(presetLine1(item.params)).font(.caption2)
+                                Text(presetDetailLine(item.params)).font(.caption2).foregroundColor(.secondary)
+                                HStack(spacing: 14) {
+                                    Button("读取此方案") {
+                                        self.applyParams(item.params)
+                                        if let nm = item.name { self.presetNameText = nm }
+                                        hub.paramSavedNote = "已读取参数方案「" + item.displayTitle + "」"
+                                    }.font(.caption2)
+                                    Button("删除") { hub.deleteParamPreset(item) }.font(.caption2).foregroundColor(.red)
+                                }
+                            }
                         }
                     }
                 }
+            } else {
+                Text(section4CollapsedSummary())
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(3)
             }
-            Text(hub.paramSavedNote).font(.caption2).foregroundColor(.green)
-            DisclosureGroup("已保存的参数方案 (\(hub.savedParamPresets.count))", isExpanded: $showParamsList) {
-                ForEach(hub.savedParamPresets) { item in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(item.displayTitle).font(.caption).fontWeight(.semibold)
-                        Text(item.savedAt + " 保存").font(.caption2).foregroundColor(.secondary)
-                        Text(presetLine1(item.params)).font(.caption2)
-                        Text(presetDetailLine(item.params)).font(.caption2).foregroundColor(.secondary)
-                        HStack(spacing: 14) {
-                            Button("读取此方案") {
-                                self.applyParams(item.params)
-                                if let nm = item.name { self.presetNameText = nm }
-                                hub.paramSavedNote = "已读取参数方案「" + item.displayTitle + "」"
-                            }.font(.caption2)
-                            Button("删除") { hub.deleteParamPreset(item) }.font(.caption2).foregroundColor(.red)
-                        }
-                    }
+        } header: {
+            Button(action: { self.section4Expanded.toggle() }) {
+                HStack(spacing: 6) {
+                    Text("4. 点击参数（" + (section4Expanded ? "展开中，点此收起" : "已收起，点这里展开")) )
+                        .font(.subheadline)
+                        .foregroundColor(.primary)
+                    Spacer()
+                    Image(systemName: section4Expanded ? "chevron.up" : "chevron.down")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
-            }
+            }.buttonStyle(.plain)
         }
+    }
+
+    private func section4CollapsedSummary() -> String {
+        let t1 = "目标(" + actXText + "," + actYText + ") 连" + tapTimesText + "下×" + holdMsText + "ms 间" + gapSecText + "s 识" + scanSecText + "s"
+        let t2 = " ｜ 触发(" + trigXText + "," + trigYText + ") 连" + trigTimesText + "下×" + trigIvMsText + "ms 间" + trigGapText + "s 识" + trigScanSecText + "s"
+        return t1 + "\n" + t2 + "\n点上方标题可展开修改或保存参数/命名方案。"
     }
 
     @ViewBuilder

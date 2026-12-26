@@ -110,6 +110,8 @@ final class LiveOCRSyncHub: ObservableObject {
             config.actionX = 85; config.actionY = 92
             config.globalClickGapSec = 0; config.intervalSec = 0.5
             config.clickIntervalMs = 200; config.clickTimes = 2
+            config.trigClickTimes = 5; config.trigClickIntervalMs = 100
+            config.trigGapSec = 0; config.trigIntervalSec = 0.5
             config.cooldownSec = 0
             config.tapTriggerOnRefresh = true
         }
@@ -118,6 +120,18 @@ final class LiveOCRSyncHub: ObservableObject {
             if config.preACount == 5 { config.preACount = 35 }
             UserDefaults.standard.set(true, forKey: "preACountDefault35MigratedV1")
         }
+        // 一次性把触发词旧默认（1下/120ms 或空值）升级为新的默认 5下/100ms，并回写本地存档防止下次冷启动又读回旧值
+        if !UserDefaults.standard.bool(forKey: "trigSpeedDefault5x100MigratedV1") {
+            if config.trigClickTimes == nil || (config.trigClickTimes == 1 && (config.trigClickIntervalMs ?? 120) == 120) {
+                config.trigClickTimes = 5
+                config.trigClickIntervalMs = 100
+            }
+            UserDefaults.standard.set(true, forKey: "trigSpeedDefault5x100MigratedV1")
+            if let d0 = try? JSONEncoder().encode(currentClickParamsSnapshot()) {
+                UserDefaults.standard.set(d0, forKey: paramsOnlyKey)
+            }
+        }
+
         config.cooldownSec = 0 // 同词冷却始终 0（同词不冷却）
         config.preAEnabled = true
         config.burstBeforeLive = false

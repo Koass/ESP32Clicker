@@ -38,8 +38,8 @@ struct LiveOCRConfig: Codable {
     var clickIntervalMs: Int = 120
     var peripheralName: String = "ESP32-Mouse"
     var globalClickGapSec: Double? = nil // 两次任意自动点击之间的最小间隔（秒），可选以兼容旧存档
-    var trigClickTimes: Int? = nil        // 触发词每次连点数（独立于目标词），默认 1
-    var trigClickIntervalMs: Int? = nil   // 触发词连点单下间隔（ms），默认 120
+    var trigClickTimes: Int? = nil        // 触发词每次连点数（独立于目标词），默认 5
+    var trigClickIntervalMs: Int? = nil   // 触发词连点单下间隔（ms），默认 100
     var trigGapSec: Double? = nil         // 触发词两次点击最小间隔（秒），默认 0（与目标词计时互不影响）
     var trigIntervalSec: Double? = nil    // 屏幕上有触发词时的抓屏识别间隔（秒），默认 0.5
     // 以下均为新增可选字段，保证旧本地存档 JSON 解码不失败
@@ -129,8 +129,8 @@ struct LiveOCRConfig: Codable {
 
     var effectiveTriggerX: Double { min(100.0, max(0.0, triggerX ?? 50.0)) }
     var effectiveTriggerY: Double { min(100.0, max(0.0, triggerY ?? 62.0)) }
-    var effectiveTrigClickTimes: Int { max(1, min(20, trigClickTimes ?? 1)) }
-    var effectiveTrigClickIntervalMs: Int { max(50, min(2000, trigClickIntervalMs ?? 120)) }
+    var effectiveTrigClickTimes: Int { max(1, min(20, trigClickTimes ?? 5)) }
+    var effectiveTrigClickIntervalMs: Int { max(50, min(2000, trigClickIntervalMs ?? 100)) }
     var effectiveTrigGapSec: Double { max(0.0, min(60.0, trigGapSec ?? 0)) }
     var effectiveTrigIntervalSec: Double { max(0.2, min(10.0, trigIntervalSec ?? 0.5)) }
     var effectiveActionX: Double { min(100.0, max(0.0, actionX ?? 85.0)) }
