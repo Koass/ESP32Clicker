@@ -15,6 +15,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var perKeywordLastHit: [String: TimeInterval] = [:]
     private var lastAnyClickTime: TimeInterval = 0
     private var lastTrigClickTime: TimeInterval = 0     // 触发词上次点击时间（独立于目标词计时）
+    private var triggerBurstEndTime: TimeInterval = 0    // 最近一次下发触发连点预计在板端跑完的时刻（期间高频盯屏）
     private var lastTargetClickTime: TimeInterval = 0   // 目标词上次点击时间
     private var lastFrameHadTrigger: Bool = false        // 上一帧是否识别到触发词（决定下一次抓屏识别间隔）
     private var lastAnalyzedTime: TimeInterval = 0
@@ -144,6 +145,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 }
                 burstHoldUntilEpochMs = nil
                 parallelSwitchedToOCR = false
+                triggerBurstEndTime = 0
                 if newConfig.effectiveExternalPreATiming && newConfig.effectivePreAEnabled {
                     // 前置单A已由主App用 ESP32 本地 AT 任务预装：扩展不重复下发单A，只按本地时钟等到单A跑完再实时接管
                     burstExecuted = true
@@ -213,7 +215,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let nowTs = lastFrameTimestamp
         let grabUptime = ProcessInfo.processInfo.systemUptime
         let parallelWait = config.effectiveParallelMode && !parallelSwitchedToOCR && config.autoClick
-        let frameMinGap: TimeInterval = parallelWait ? 0.02 : 0.15
+        let watchingBurstFrame = nowTs < triggerBurstEndTime
+        let frameMinGap: TimeInterval = (parallelWait || watchingBurstFrame) ? 0.02 : 0.15
         if isProcessingFrame || (nowTs - lastFrameTime) < frameMinGap {
             frameLock.unlock()
             return
@@ -276,7 +279,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let parallelPreSwitch = currentConfig.effectiveParallelMode && !parallelSwitchedToOCR && currentConfig.autoClick
         // 并行点A等待切换期间：取消额外 OCR 空闲节流，上一帧识别完立刻识别最新帧（帧处理互斥锁保证不重叠）
         let baseScanSec = lastFrameHadTrigger ? currentConfig.effectiveTrigIntervalSec : currentConfig.intervalSec
-        let ocrMinGap: TimeInterval = parallelPreSwitch ? 0.02 : max(0.2, baseScanSec)
+        let watchingBurst = nowTs < triggerBurstEndTime
+        let ocrMinGap: TimeInterval = (parallelPreSwitch || watchingBurst) ? 0.02 : max(0.2, baseScanSec)
         if (nowTs - lastAnalyzedTime) < ocrMinGap { return }
         lastAnalyzedTime = nowTs
 
@@ -436,27 +440,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 let yRaw = Int((min(100, max(0, ty)) / 100.0 * 32767.0).rounded())
                 let times = currentConfig.effectiveTrigClickTimes
                 let interval = currentConfig.effectiveTrigClickIntervalMs
-                forwardCommandToApp("TAPAT \(xRaw) \(yRaw) \(times) \(interval)", reason: "点触发位置")
+                forwardCommandToApp("FASTAT \(xRaw) \(yRaw) \(times) \(interval)", reason: "点触发位置(极速版)")
                 lastTrigClickTime = nowTs
                 lastAnyClickTime = nowTs
-                status.lastAction = "有触发词 → 点触发坐标 (\(xRaw),\(yRaw)) x\(times) 间隔\(interval)ms，不点目标"
+                triggerBurstEndTime = nowTs + (Double(times * interval) / 1000.0) + 0.08
+                status.lastAction = "有触发词 → 极速点触发坐标 (\(xRaw),\(yRaw)) x\(times)×\(interval)ms（动作执行中高频盯屏，消失立即打断）"
             }
             return
         }
 
-        // 分支 2：触发词全没了（刷新没了）→ 识别目标词列表中的任意一个目标词
-        if let eb = extraBlock {
-            status.lastHit = "无触发词，但含排除词「\(eb)」"
-            status.lastAction = "排除词「\(eb)」命中，本次不点"
-            return
-        }
-
-        if targetWords.isEmpty {
-            // 用户清空目标词框：触发词没了就直接点目标坐标
-            clickTargetPosition(currentConfig)
-            return
-        }
-
+        // 分支 2：触发词全没了（刷新没了）→ 立即打断还没做完的触发动作，不等它跑完
         var matchedTarget: String? = nil
         for gw in targetWords {
             let gn = gw.components(separatedBy: .whitespacesAndNewlines).joined()
@@ -466,15 +459,37 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
+        let targetReadyNow = (extraBlock == nil) && (targetWords.isEmpty || matchedTarget != nil)
+        if nowTs < triggerBurstEndTime {
+            // 若本帧马上就要点目标：FASTAT 在板端自带 stopJob 会直接停掉剩余触发连点，无需多发 STOP 包抢时间
+            // 若本帧还不能点目标（目标词未出现或有排除词）：立刻发 STOP 刹停板上剩余触发点击，防止页面跳转多戳
+            triggerBurstEndTime = 0
+            if !targetReadyNow {
+                forwardCommandToApp("STOP", reason: "触发词消失立即刹停剩余触发动作")
+                lastTrigClickTime = nowTs
+            }
+        }
+
+        if let eb = extraBlock {
+            status.lastHit = "触发词已消失，剩余触发动作已刹停；含排除词「\(eb)」"
+            status.lastAction = "排除词「\(eb)」命中，本次不点目标"
+            return
+        }
+
+        if targetWords.isEmpty {
+            clickTargetPosition(currentConfig, interruptedBurst: true)
+            return
+        }
+
         if let gt = matchedTarget {
-            clickTargetPosition(currentConfig, matchedWord: gt)
+            clickTargetPosition(currentConfig, matchedWord: gt, interruptedBurst: true)
         } else {
-            status.lastHit = "触发词已消失（当前未识别到目标词）"
-            status.lastAction = "正在等待识别目标词（" + targetWords.joined(separator: " / ") + "）"
+            status.lastHit = "触发词已消失（剩余触发动作已停，当前未识别到目标词）"
+            status.lastAction = "正在快速等待目标词（" + targetWords.joined(separator: " / ") + "）"
         }
     }
 
-    private func clickTargetPosition(_ currentConfig: LiveOCRConfig, matchedWord: String? = nil) {
+    private func clickTargetPosition(_ currentConfig: LiveOCRConfig, matchedWord: String? = nil, interruptedBurst: Bool = false) {
         let tGap = currentConfig.effectiveGlobalClickGapSec
         let nowT = nowTsSafe()
         if tGap > 0 && nowT - lastTargetClickTime < tGap {
@@ -489,14 +504,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let yRaw = Int((min(100, max(0, ay)) / 100.0 * 32767.0).rounded())
         let times = max(1, min(20, currentConfig.clickTimes))
         let interval = max(50, min(2000, currentConfig.clickIntervalMs))
-        forwardCommandToApp("TAPAT \(xRaw) \(yRaw) \(times) \(interval)", reason: "点目标位置")
+        triggerBurstEndTime = 0
+        forwardCommandToApp("FASTAT \(xRaw) \(yRaw) \(times) \(interval)", reason: "点目标位置(极速打断)")
         lastAnyClickTime = nowT
+        let tag = interruptedBurst ? "触发消失即打断" : "刷新没了"
         if let mw = matchedWord {
-            status.lastHit = "刷新没了，识别到目标词「\(mw)」"
+            status.lastHit = "\(tag)，识别到目标词「\(mw)」"
         } else {
-            status.lastHit = "触发词已消失（直接点目标）"
+            status.lastHit = "触发词消失即切目标（FASTAT 极速首按）"
         }
-        status.lastAction = "已点目标坐标 (\(xRaw),\(yRaw)) x\(times)"
+        status.lastAction = "已立即打断并发目标 FASTAT (\(xRaw),\(yRaw)) x\(times)×\(interval)ms（板端停旧动作+10ms首按）"
     }
 
     private func nowTsSafe() -> TimeInterval { Date().timeIntervalSince1970 }
