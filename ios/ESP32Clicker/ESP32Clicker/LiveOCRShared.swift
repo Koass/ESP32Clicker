@@ -482,12 +482,19 @@ struct SavedParamPreset: Identifiable, Codable {
     var id: UUID
     var params: ClickParamsOnly
     var savedAt: String
+    var name: String? = nil
 
-    init(params: ClickParamsOnly) {
+    init(params: ClickParamsOnly, name: String? = nil) {
         self.id = UUID()
         self.params = params
+        self.name = (name?.isEmpty == false) ? name : nil
         let f = DateFormatter()
         f.dateFormat = "MM-dd HH:mm:ss"
         self.savedAt = f.string(from: Date())
+    }
+
+    var displayTitle: String {
+        if let n = name, !n.isEmpty { return n }
+        return savedAt + " 保存"
     }
 }

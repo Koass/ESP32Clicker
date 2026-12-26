@@ -566,9 +566,8 @@ final class LiveOCRSyncHub: ObservableObject {
         rules.removeAll { $0.id == id }
     }
 
-    // 保存参数：只保存数值/开关类点击参数，绝不碰触发词和目标词文字
-    func saveClickParamsOnly() {
-        let p = ClickParamsOnly(
+    private func currentClickParamsSnapshot() -> ClickParamsOnly {
+        return ClickParamsOnly(
             preAX: config.effectivePreAX, preAY: config.effectivePreAY,
             preAIntervalMs: config.effectivePreAIntervalMs, preACount: config.effectivePreACount,
             triggerX: config.effectiveTriggerX, triggerY: config.effectiveTriggerY,
@@ -577,18 +576,49 @@ final class LiveOCRSyncHub: ObservableObject {
             clickIntervalMs: config.clickIntervalMs, clickTimes: config.clickTimes,
             tapTrigger: config.effectiveTapTriggerOnRefresh
         )
+    }
+
+    private func persistParamPresetsList() {
+        if savedParamPresets.count > 60 { savedParamPresets.removeLast(savedParamPresets.count - 60) }
+        if let listData = try? JSONEncoder().encode(savedParamPresets) {
+            UserDefaults.standard.set(listData, forKey: paramListKey)
+        }
+    }
+
+    // 保存参数：只保存数值/开关类点击参数，绝不碰触发词和目标词文字
+    func saveClickParamsOnly() {
+        let p = currentClickParamsSnapshot()
         if let data = try? JSONEncoder().encode(p) {
             UserDefaults.standard.set(data, forKey: paramsOnlyKey)
         }
         savedParamPresets.insert(SavedParamPreset(params: p), at: 0)
-        if savedParamPresets.count > 20 { savedParamPresets.removeLast() }
-        if let listData = try? JSONEncoder().encode(savedParamPresets) {
-            UserDefaults.standard.set(listData, forKey: paramListKey)
-        }
+        persistParamPresetsList()
         pushNow()
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
         paramSavedNote = "参数已保存(" + f.string(from: Date()) + ")，点「读取参数」可取回"
+    }
+
+    // 按自定义名字保存当前点击参数（如 iphone13）：同名方案直接覆盖更新，方便以后一键调用
+    @discardableResult
+    func saveNamedParamPreset(named rawName: String) -> Bool {
+        let clean = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else {
+            paramSavedNote = "请先填写方案名字（例如 iphone13）再保存"
+            return false
+        }
+        let p = currentClickParamsSnapshot()
+        if let data = try? JSONEncoder().encode(p) {
+            UserDefaults.standard.set(data, forKey: paramsOnlyKey)
+        }
+        savedParamPresets.removeAll { ($0.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == clean }
+        savedParamPresets.insert(SavedParamPreset(params: p, name: clean), at: 0)
+        persistParamPresetsList()
+        pushNow()
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        paramSavedNote = "已把当前这套参数存为「" + clean + "」（" + f.string(from: Date()) + "），下次点「" + clean + "」即可一键读取"
+        return true
     }
 
     // 读取：从磁盘读回上次「保存参数」存下的参数（不读取任何文字）

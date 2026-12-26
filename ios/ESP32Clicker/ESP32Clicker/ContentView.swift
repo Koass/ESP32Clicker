@@ -32,6 +32,7 @@ struct HomeMergedView: View {
     @State private var targetText: String = "立即支付"
     @State private var showWordsList = false
     @State private var showParamsList = false
+    @State private var presetNameText: String = "iphone13"
 
     // 点击参数（只属于「保存参数 / 读取参数」，一行一个参数）
     @State private var axText: String = "85"
@@ -519,17 +520,50 @@ struct HomeMergedView: View {
                 Button("恢复默认") { applyDefaultParams() }.font(.caption).buttonStyle(.bordered)
                 Spacer()
             }
+            HStack(spacing: 8) {
+                TextField("方案名字", text: $presetNameText)
+                    .font(.caption)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: 80, maxWidth: 120)
+                Button("把当前参数存为此名字") {
+                    self.collectParams()
+                    if self.hub.saveNamedParamPreset(named: self.presetNameText) {
+                        self.hub.hideKeyboard()
+                    }
+                }.font(.caption).buttonStyle(.borderedProminent)
+                Spacer()
+            }
+            if !self.namedParamPresets.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(self.namedParamPresets) { item in
+                            Button(action: {
+                                self.presetNameText = item.name ?? ""
+                                self.applyParams(item.params)
+                                hub.paramSavedNote = "已一键读取参数方案「" + (item.name ?? item.savedAt) + "」"
+                            }) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "bolt.fill").font(.caption2)
+                                    Text(item.name ?? item.savedAt).font(.caption)
+                                }.padding(.horizontal, 8).padding(.vertical, 4)
+                            }.buttonStyle(.borderedProminent).tint(.blue)
+                        }
+                    }
+                }
+            }
             Text(hub.paramSavedNote).font(.caption2).foregroundColor(.green)
             DisclosureGroup("已保存的参数方案 (\(hub.savedParamPresets.count))", isExpanded: $showParamsList) {
                 ForEach(hub.savedParamPresets) { item in
                     VStack(alignment: .leading, spacing: 3) {
+                        Text(item.displayTitle).font(.caption).fontWeight(.semibold)
                         Text(item.savedAt + " 保存").font(.caption2).foregroundColor(.secondary)
                         Text(presetLine1(item.params)).font(.caption2)
                         Text(presetDetailLine(item.params)).font(.caption2).foregroundColor(.secondary)
                         HStack(spacing: 14) {
                             Button("读取此方案") {
                                 self.applyParams(item.params)
-                                hub.paramSavedNote = "已读取 " + item.savedAt + " 保存的参数方案"
+                                if let nm = item.name { self.presetNameText = nm }
+                                hub.paramSavedNote = "已读取参数方案「" + item.displayTitle + "」"
                             }.font(.caption2)
                             Button("删除") { hub.deleteParamPreset(item) }.font(.caption2).foregroundColor(.red)
                         }
@@ -551,6 +585,13 @@ struct HomeMergedView: View {
                 .frame(width: 88)
                 .font(.callout)
             Text(unit).font(.caption).foregroundColor(.secondary).frame(width: 24, alignment: .leading)
+        }
+    }
+
+    private var namedParamPresets: [SavedParamPreset] {
+        hub.savedParamPresets.filter { item in
+            guard let n = item.name else { return false }
+            return !n.isEmpty
         }
     }
 
