@@ -436,6 +436,15 @@ struct HomeMergedView: View {
                 Text("点蓝钮开屏幕抓屏（纯单A模式不用开）").font(.caption2)
             }
             Toggle("后台保活（切 App 持续点击）", isOn: Binding(get: { hub.keepAliveEnabled }, set: { hub.setKeepAlive($0) })).font(.caption)
+            Toggle("按音量-键紧急停止脚本", isOn: Binding(get: { hub.volumeStopEnabled }, set: { hub.setVolumeStop($0) })).font(.caption)
+            if hub.volumeStopEnabled {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("按音量-立即停全部点击（后台切 App 也有效）；音量会自动调回原值方便下次再按").font(.caption2).foregroundColor(.secondary)
+                    if !hub.volumeStopNote.isEmpty {
+                        Text(hub.volumeStopNote).font(.caption2).foregroundColor(.red)
+                    }
+                }
+            }
         }
     }
 

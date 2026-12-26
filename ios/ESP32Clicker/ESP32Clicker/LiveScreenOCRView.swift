@@ -1,4 +1,5 @@
 import AVFoundation
+import MediaPlayer
 import UIKit
 import SwiftUI
 import ReplayKit
@@ -45,6 +46,14 @@ final class LiveOCRSyncHub: ObservableObject {
     @Published var paramSavedNote: String = ""
     @Published var textSavedNote: String = ""
     @Published var keepAliveEnabled: Bool = true
+    // 音量- 紧急停止脚本
+    @Published var volumeStopEnabled: Bool = UserDefaults.standard.bool(forKey: "volumeMinusStopEnabled")
+    @Published var volumeStopNote: String = ""
+    private var volObservation: NSKeyValueObservation?
+    private var lastObservedVol: Float = 0.5
+    private var volumeRestoreTarget: Float = 0.5
+    private var ignoreVolUntil: TimeInterval = 0
+    private var mpVolumeView: MPVolumeView?
     // 猫眼网络时间校对状态与偏移量（offset = 猫眼服务器时间 - 本机系统时间，单位 ms）
     @Published var timeCalibStatus: String = "未校对：当前使用本机系统时间"
     @Published var isTimeCalibrated: Bool = false
@@ -171,8 +180,116 @@ final class LiveOCRSyncHub: ObservableObject {
                       type == .ended else { return }
                 if self?.keepAliveEnabled == true { self?.startKeepAlive() }
             }
+            NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self = self, self.volumeStopEnabled else { return }
+                // 回到前台时重新确保监听器挂载有效
+                if self.volObservation == nil { self.startVolumeStopWatch() }
+            }
         }
         if keepAliveEnabled { startKeepAlive() }
+        if volumeStopEnabled { startVolumeStopWatch() }
+    }
+
+    // MARK: - 音量- 键紧急停止
+
+    func setVolumeStop(_ enabled: Bool) {
+        volumeStopEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "volumeMinusStopEnabled")
+        if enabled {
+            // 开启时顺便把系统音量提到适中位置，保证音量- 按键一定有音量变化可检测
+            let cur = AVAudioSession.sharedInstance().outputVolume
+            if cur < 0.2 { restoreSystemVolume(0.35) }
+            startVolumeStopWatch()
+            let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
+            volumeStopNote = "已开启音量-停止监听（" + f.string(from: Date()) + "）"
+        } else {
+            stopVolumeStopWatch()
+            volumeStopNote = "已关闭音量-停止"
+        }
+    }
+
+    private func ensureMPVolumeView() {
+        if mpVolumeView == nil {
+            let v = MPVolumeView(frame: CGRect(x: 2, y: 2, width: 4, height: 4))
+            v.showsRouteButton = false
+            v.showsVolumeSlider = true
+            v.alpha = 0.01
+            v.isUserInteractionEnabled = false
+            mpVolumeView = v
+        }
+        guard let v = mpVolumeView, v.superview == nil else { return }
+        if let win = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap({ $0.windows })
+            .first(where: { $0.isKeyWindow }) ?? UIApplication.shared.windows.first {
+            win.addSubview(v)
+        }
+    }
+
+    private func startVolumeStopWatch() {
+        stopVolumeStopWatch()
+        ensureMPVolumeView()
+        let session = AVAudioSession.sharedInstance()
+        // 确保音频会话处于活跃状态（后台也能收到音量变化回调）
+        if keepAliveEnabled { startKeepAlive() }
+        else {
+            try? session.setCategory(.playback, options: [.mixWithOthers])
+            try? session.setActive(true)
+        }
+        let cur = session.outputVolume
+        lastObservedVol = cur
+        volumeRestoreTarget = cur < 0.15 ? 0.3 : cur
+
+        volObservation = session.observe(\.outputVolume, options: [.new]) { [weak self] sess, change in
+            let newVol = change.newValue ?? sess.outputVolume
+            DispatchQueue.main.async {
+                guard let self = self, self.volumeStopEnabled else { return }
+                let nowTs = Date().timeIntervalSince1970
+                if nowTs < self.ignoreVolUntil {
+                    self.lastObservedVol = newVol
+                    return
+                }
+                // 音量下降视为按下音量-
+                if newVol < self.lastObservedVol - 0.004 {
+                    self.lastObservedVol = newVol
+                    self.triggerVolumeStop()
+                } else {
+                    self.lastObservedVol = newVol
+                    if newVol < 0.12 { self.volumeRestoreTarget = 0.3 }
+                }
+            }
+        }
+    }
+
+    private func stopVolumeStopWatch() {
+        volObservation?.invalidate()
+        volObservation = nil
+    }
+
+    private func triggerVolumeStop() {
+        stopAll() // 停止一切点击（含并行A、定时任务、实时找字）并下发 STOP
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
+        volumeStopNote = "已触发停止！音量- 按下于 " + f.string(from: Date()) + "，所有脚本已停"
+        manualSyncResult = "音量- 紧急停止已生效：所有自动点击均已停止"
+        // 恢复音量到基准值，方便下一次继续按音量- 仍能触发
+        restoreSystemVolume(volumeRestoreTarget)
+    }
+
+    private func restoreSystemVolume(_ target: Float) {
+        ignoreVolUntil = Date().timeIntervalSince1970 + 0.75
+        lastObservedVol = target
+        ensureMPVolumeView()
+        guard let slider = mpVolumeView?.subviews.first(where: { $0 is UISlider }) as? UISlider else { return }
+        slider.setValue(target, animated: false)
+        slider.sendActions(for: .valueChanged)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard let self = self else { return }
+            let cur = AVAudioSession.sharedInstance().outputVolume
+            if abs(cur - target) > 0.04, let s = self.mpVolumeView?.subviews.first(where: { $0 is UISlider }) as? UISlider {
+                s.setValue(target, animated: false)
+                s.sendActions(for: .valueChanged)
+            }
+        }
     }
 
     func setKeepAlive(_ enabled: Bool) {
