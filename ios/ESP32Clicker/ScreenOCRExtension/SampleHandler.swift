@@ -278,9 +278,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         let parallelPreSwitch = currentConfig.effectiveParallelMode && !parallelSwitchedToOCR && currentConfig.autoClick
         // 并行点A等待切换期间：取消额外 OCR 空闲节流，上一帧识别完立刻识别最新帧（帧处理互斥锁保证不重叠）
-        let baseScanSec = lastFrameHadTrigger ? currentConfig.effectiveTrigIntervalSec : currentConfig.intervalSec
+        let baseScanSec = currentConfig.intervalSec // 触发与目标共用统一识屏间隔
         let watchingBurst = nowTs < triggerBurstEndTime
-        let ocrMinGap: TimeInterval = (parallelPreSwitch || watchingBurst) ? 0.02 : max(0.2, baseScanSec)
+        let ocrMinGap: TimeInterval = (parallelPreSwitch || watchingBurst) ? 0.02 : max(0.05, baseScanSec)
         if (nowTs - lastAnalyzedTime) < ocrMinGap { return }
         lastAnalyzedTime = nowTs
 

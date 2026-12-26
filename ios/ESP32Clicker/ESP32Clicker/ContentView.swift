@@ -45,13 +45,12 @@ struct HomeMergedView: View {
     @State private var actXText: String = "85"
     @State private var actYText: String = "92"
     @State private var gapSecText: String = "0"
-    @State private var scanSecText: String = "0.5"
+    @State private var scanSecText: String = "0.2"
     @State private var holdMsText: String = "200"
-    @State private var tapTimesText: String = "2"
-    @State private var trigTimesText: String = "5"
+    @State private var tapTimesText: String = "1"
+    @State private var trigTimesText: String = "2"
     @State private var trigIvMsText: String = "100"
     @State private var trigGapText: String = "0"
-    @State private var trigScanSecText: String = "0.5"
     @State private var showAlert = false
 
     private var earlyMsClamped: Int64 {
@@ -125,14 +124,14 @@ struct HomeMergedView: View {
         hub.config.actionX = doubleFrom(actXText, fallback: 85, minV: 0, maxV: 100)
         hub.config.actionY = doubleFrom(actYText, fallback: 92, minV: 0, maxV: 100)
         hub.config.globalClickGapSec = max(0, min(60, doubleFrom(gapSecText, fallback: 0, minV: 0, maxV: 60)))
-        hub.config.intervalSec = max(0.2, min(10, doubleFrom(scanSecText, fallback: 0.5, minV: 0.2, maxV: 10)))
+        hub.config.intervalSec = max(0.05, min(10, doubleFrom(scanSecText, fallback: 0.2, minV: 0.05, maxV: 10)))
         hub.config.cooldownSec = 0
         hub.config.clickIntervalMs = intFrom(holdMsText, fallback: 200, minV: 50, maxV: 2000)
         hub.config.clickTimes = intFrom(tapTimesText, fallback: 2, minV: 1, maxV: 20)
-        hub.config.trigClickTimes = intFrom(trigTimesText, fallback: 5, minV: 1, maxV: 20)
+        hub.config.trigClickTimes = intFrom(trigTimesText, fallback: 2, minV: 1, maxV: 20)
         hub.config.trigClickIntervalMs = intFrom(trigIvMsText, fallback: 100, minV: 50, maxV: 2000)
         hub.config.trigGapSec = max(0, min(60, doubleFrom(trigGapText, fallback: 0, minV: 0, maxV: 60)))
-        hub.config.trigIntervalSec = max(0.2, min(10, doubleFrom(trigScanSecText, fallback: 0.5, minV: 0.2, maxV: 10)))
+        hub.config.trigIntervalSec = hub.config.intervalSec
     }
 
     private func applyParams(_ p: ClickParamsOnly) {
@@ -148,25 +147,17 @@ struct HomeMergedView: View {
         scanSecText = fmtNum(p.intervalSec)
         holdMsText = String(p.clickIntervalMs)
         tapTimesText = String(p.clickTimes)
-        trigTimesText = String(p.trigClickTimes ?? 5)
+        trigTimesText = String(p.trigClickTimes ?? 2)
         trigIvMsText = String(p.trigClickIntervalMs ?? 100)
         trigGapText = fmtNum(p.trigGapSec ?? 0)
-        trigScanSecText = fmtNum(p.trigIntervalSec ?? 0.5)
         hub.config.tapTriggerOnRefresh = p.tapTrigger
         collectParams()
         hub.pushNow()
     }
 
     private func applyDefaultParams() {
-        let def = ClickParamsOnly(
-            preAX: 85, preAY: 92, preAIntervalMs: 120, preACount: 35,
-            triggerX: 50, triggerY: 62, actionX: 85, actionY: 92,
-            globalClickGapSec: 0, intervalSec: 0.5,
-            clickIntervalMs: 200, clickTimes: 2, tapTrigger: true,
-            trigClickTimes: 5, trigClickIntervalMs: 100, trigGapSec: 0, trigIntervalSec: 0.5
-        )
-        applyParams(def)
-        hub.paramSavedNote = "已恢复默认参数（触发坐标 50,62），需要保存请点「保存参数」"
+        applyParams(ClickParamsOnly.iPhone13Default)
+        hub.paramSavedNote = "已恢复 iphone13 默认参数（统一识屏0.2s、触发2下×100ms、目标1下×200ms）"
     }
 
     private func readSavedParams() {
@@ -188,6 +179,24 @@ struct HomeMergedView: View {
         hub.stopAll()
         ble.stopAutoClick()
         hub.manualSyncResult = "已全部停止（单A、定时与实时找字均已停止）"
+    }
+
+    private func syncTextFieldsFromConfig() {
+        axText = fmtNum(hub.config.effectivePreAX)
+        ayText = fmtNum(hub.config.effectivePreAY)
+        aIvText = String(hub.config.effectivePreAIntervalMs)
+        preCountText = String(hub.config.preACount ?? 35)
+        trigXText = fmtNum(hub.config.effectiveTriggerX)
+        trigYText = fmtNum(hub.config.effectiveTriggerY)
+        actXText = fmtNum(hub.config.effectiveActionX)
+        actYText = fmtNum(hub.config.effectiveActionY)
+        gapSecText = fmtNum(hub.config.globalClickGapSec ?? 0)
+        scanSecText = fmtNum(hub.config.intervalSec)
+        holdMsText = String(hub.config.clickIntervalMs)
+        tapTimesText = String(hub.config.clickTimes)
+        trigTimesText = String(hub.config.effectiveTrigClickTimes)
+        trigIvMsText = String(hub.config.effectiveTrigClickIntervalMs)
+        trigGapText = fmtNum(hub.config.effectiveTrigGapSec)
     }
 
     private func modeHintText() -> String {
@@ -364,22 +373,10 @@ struct HomeMergedView: View {
             hub.attachBLE(ble)
             trigText = hub.config.triggerWordsText ?? "刷新"
             targetText = hub.config.targetWordsText ?? "立即支付"
-            axText = fmtNum(hub.config.effectivePreAX)
-            ayText = fmtNum(hub.config.effectivePreAY)
-            aIvText = String(hub.config.effectivePreAIntervalMs)
-            preCountText = String(hub.config.preACount ?? 35)
-            trigXText = fmtNum(hub.config.effectiveTriggerX)
-            trigYText = fmtNum(hub.config.effectiveTriggerY)
-            actXText = fmtNum(hub.config.effectiveActionX)
-            actYText = fmtNum(hub.config.effectiveActionY)
-            gapSecText = fmtNum(hub.config.globalClickGapSec ?? 0)
-            scanSecText = fmtNum(hub.config.intervalSec)
-            holdMsText = String(hub.config.clickIntervalMs)
-            tapTimesText = String(hub.config.clickTimes)
-            trigTimesText = String(hub.config.effectiveTrigClickTimes)
-            trigIvMsText = String(hub.config.effectiveTrigClickIntervalMs)
-            trigGapText = fmtNum(hub.config.effectiveTrigGapSec)
-            trigScanSecText = fmtNum(hub.config.effectiveTrigIntervalSec)
+            syncTextFieldsFromConfig()
+        }
+        .onReceive(hub.$config) { _ in
+            self.syncTextFieldsFromConfig()
         }
     }
 
@@ -512,6 +509,13 @@ struct HomeMergedView: View {
     @ViewBuilder
     private var sectionParams: some View {
         Section {
+            Group {
+                Text("识别手机：" + hub.phoneModelInfoText).font(.caption2).foregroundColor(.secondary)
+                Toggle("识别到 iPhone13 自动套用 iphone13 参数", isOn: Binding(get: { hub.autoIPhone13PresetEnabled }, set: { hub.setAutoIPhone13PresetEnabled($0) })).font(.caption2)
+                if !hub.phoneAutoPresetNote.isEmpty {
+                    Text(hub.phoneAutoPresetNote).font(.caption2).foregroundColor(.blue).lineLimit(2)
+                }
+            }
             if section4Expanded {
                 Group {
 
@@ -525,19 +529,18 @@ struct HomeMergedView: View {
                     Group {
                         paramRow("触发词坐标 X", $trigXText, unit: "%", hint: "50")
                         paramRow("触发词坐标 Y", $trigYText, unit: "%", hint: "62")
-                        paramRow("触发词连点数", $trigTimesText, unit: "下", hint: "5", isDecimal: false)
+                        paramRow("触发词连点数", $trigTimesText, unit: "下", hint: "2", isDecimal: false)
                         paramRow("触发词单下间隔", $trigIvMsText, unit: "ms", hint: "100", isDecimal: false)
                         paramRow("触发词两次最小间隔", $trigGapText, unit: "秒", hint: "0")
-                        paramRow("触发词在屏识别间隔", $trigScanSecText, unit: "秒", hint: "0.5")
                     }
                     Text("— 目标词参数（触发词消失后生效）—").font(.caption2).foregroundColor(.blue)
                     Group {
                         paramRow("目标词坐标 X", $actXText, unit: "%", hint: "85")
                         paramRow("目标词坐标 Y", $actYText, unit: "%", hint: "92")
-                        paramRow("目标词连点数", $tapTimesText, unit: "下", hint: "2", isDecimal: false)
+                        paramRow("目标词连点数", $tapTimesText, unit: "下", hint: "1", isDecimal: false)
                         paramRow("目标词单下间隔", $holdMsText, unit: "ms", hint: "200", isDecimal: false)
                         paramRow("目标词两次最小间隔", $gapSecText, unit: "秒", hint: "0")
-                        paramRow("无触发词识别间隔", $scanSecText, unit: "秒", hint: "0.5")
+                        paramRow("统一抓屏识别间隔", $scanSecText, unit: "秒", hint: "0.2")
                     }
     
                 }
@@ -629,9 +632,9 @@ struct HomeMergedView: View {
     }
 
     private func section4CollapsedSummary() -> String {
-        let t1 = "目标(" + actXText + "," + actYText + ") 连" + tapTimesText + "下×" + holdMsText + "ms 间" + gapSecText + "s 识" + scanSecText + "s"
-        let t2 = " ｜ 触发(" + trigXText + "," + trigYText + ") 连" + trigTimesText + "下×" + trigIvMsText + "ms 间" + trigGapText + "s 识" + trigScanSecText + "s"
-        return t1 + "\n" + t2 + "\n点上方标题可展开修改或保存参数/命名方案。"
+        let t1 = "目标(" + actXText + "," + actYText + ") 连" + tapTimesText + "下×" + holdMsText + "ms ｜ 触发(" + trigXText + "," + trigYText + ") 连" + trigTimesText + "下×" + trigIvMsText + "ms"
+        let t2 = "统一识屏间隔 " + scanSecText + " 秒（最小可填0.05）；点标题展开修改或保存。"
+        return t1 + "\n" + t2
     }
 
     @ViewBuilder

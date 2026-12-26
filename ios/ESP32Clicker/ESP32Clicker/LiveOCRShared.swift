@@ -32,7 +32,7 @@ struct OCRRuleItem: Codable {
 struct LiveOCRConfig: Codable {
     var keywordsText: String = "领取\n立即购买\n确定"
     var autoClick: Bool = false
-    var intervalSec: Double = 1.0
+    var intervalSec: Double = 0.2 // 统一抓屏识别间隔（触发与目标共用），默认 0.2s
     var cooldownSec: Double = 0.0
     var clickTimes: Int = 1
     var clickIntervalMs: Int = 120
@@ -129,10 +129,10 @@ struct LiveOCRConfig: Codable {
 
     var effectiveTriggerX: Double { min(100.0, max(0.0, triggerX ?? 50.0)) }
     var effectiveTriggerY: Double { min(100.0, max(0.0, triggerY ?? 62.0)) }
-    var effectiveTrigClickTimes: Int { max(1, min(20, trigClickTimes ?? 5)) }
+    var effectiveTrigClickTimes: Int { max(1, min(20, trigClickTimes ?? 2)) }
     var effectiveTrigClickIntervalMs: Int { max(50, min(2000, trigClickIntervalMs ?? 100)) }
     var effectiveTrigGapSec: Double { max(0.0, min(60.0, trigGapSec ?? 0)) }
-    var effectiveTrigIntervalSec: Double { max(0.2, min(10.0, trigIntervalSec ?? 0.5)) }
+    var effectiveTrigIntervalSec: Double { max(0.05, min(10.0, trigIntervalSec ?? intervalSec)) }
     var effectiveActionX: Double { min(100.0, max(0.0, actionX ?? 85.0)) }
     var effectiveActionY: Double { min(100.0, max(0.0, actionY ?? 92.0)) }
 
@@ -660,5 +660,60 @@ final class FastCommandTCPClient {
             c.send(content: data, completion: .contentProcessed { _ in })
             return true
         }
+    }
+}
+
+// MARK: - iPhone 硬件型号识别（用于 iPhone 13 自动套用参数）
+
+enum DeviceModelHelper {
+    static var machineIdentifier: String {
+        var sys = utsname()
+        uname(&sys)
+        let sz = MemoryLayout.size(ofValue: sys.machine)
+        return withUnsafePointer(to: &sys.machine) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: sz) { cstr in
+                String(cString: cstr)
+            }
+        }
+    }
+
+    static var isIPhone13Family: Bool {
+        let m = machineIdentifier
+        // iPhone14,5 = iPhone 13；14,2 = 13 Pro；14,3 = 13 Pro Max；14,4 = 13 mini
+        return m == "iPhone14,5" || m == "iPhone14,2" || m == "iPhone14,3" || m == "iPhone14,4"
+    }
+
+    static var marketingName: String {
+        let map: [String: String] = [
+            "iPhone14,5": "iPhone 13",
+            "iPhone14,2": "iPhone 13 Pro",
+            "iPhone14,3": "iPhone 13 Pro Max",
+            "iPhone14,4": "iPhone 13 mini",
+            "iPhone14,7": "iPhone 14",
+            "iPhone14,8": "iPhone 14 Plus",
+            "iPhone15,2": "iPhone 14 Pro",
+            "iPhone15,3": "iPhone 14 Pro Max",
+            "iPhone15,4": "iPhone 15",
+            "iPhone15,5": "iPhone 15 Plus",
+            "iPhone16,1": "iPhone 15 Pro",
+            "iPhone16,2": "iPhone 15 Pro Max"
+        ]
+        let m = machineIdentifier
+        if let n = map[m] { return n }
+        if m.hasPrefix("iPhone") { return "iPhone（" + m + "）" }
+        return m.isEmpty ? "未知设备" : m
+    }
+}
+
+extension ClickParamsOnly {
+    /// iphone13 默认参数方案：统一识屏间隔 0.2s、触发 2 下×100ms、目标 1 下×200ms
+    static var iPhone13Default: ClickParamsOnly {
+        return ClickParamsOnly(
+            preAX: 85, preAY: 92, preAIntervalMs: 120, preACount: 35,
+            triggerX: 50, triggerY: 62, actionX: 85, actionY: 92,
+            globalClickGapSec: 0, intervalSec: 0.2,
+            clickIntervalMs: 200, clickTimes: 1, tapTrigger: true,
+            trigClickTimes: 2, trigClickIntervalMs: 100, trigGapSec: 0, trigIntervalSec: 0.2
+        )
     }
 }

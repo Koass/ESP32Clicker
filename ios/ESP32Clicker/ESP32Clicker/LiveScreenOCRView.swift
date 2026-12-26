@@ -44,6 +44,10 @@ final class LiveOCRSyncHub: ObservableObject {
     @Published var syncNote: String = "开启实时屏幕直播后，配置会自动同步给后台扩展"
     @Published var manualSyncResult: String = ""
     @Published var lastSwitchLatencyText: String = ""
+    @Published var phoneModelInfoText: String = ""
+    @Published var phoneAutoPresetNote: String = ""
+    @Published var autoIPhone13PresetEnabled: Bool = true
+    private var didScheduleStartupAutoCalib = false
     @Published var paramSavedNote: String = ""
     @Published var textSavedNote: String = ""
     @Published var keepAliveEnabled: Bool = true
@@ -88,32 +92,14 @@ final class LiveOCRSyncHub: ObservableObject {
 
     private init() {
         self.config = LiveOCRConfig()
+        autoIPhone13PresetEnabled = UserDefaults.standard.object(forKey: "autoApplyIPhone13Preset") as? Bool ?? true
+        phoneModelInfoText = DeviceModelHelper.marketingName + "（" + DeviceModelHelper.machineIdentifier + "）"
         // 1) 只加载点击参数（不含任何触发词/目标词）
         if let pdata = UserDefaults.standard.data(forKey: paramsOnlyKey),
            let p = try? JSONDecoder().decode(ClickParamsOnly.self, from: pdata) {
-            config.preAX = p.preAX; config.preAY = p.preAY
-            config.preAIntervalMs = p.preAIntervalMs; config.preACount = p.preACount
-            config.triggerX = p.triggerX; config.triggerY = p.triggerY
-            config.actionX = p.actionX; config.actionY = p.actionY
-            config.globalClickGapSec = p.globalClickGapSec; config.intervalSec = p.intervalSec
-            config.clickIntervalMs = p.clickIntervalMs; config.clickTimes = p.clickTimes
-            config.tapTriggerOnRefresh = p.tapTrigger
-            config.trigClickTimes = p.trigClickTimes
-            config.trigClickIntervalMs = p.trigClickIntervalMs
-            config.trigGapSec = p.trigGapSec
-            config.trigIntervalSec = p.trigIntervalSec
+            applyClickParamsToConfig(p)
         } else {
-            // 首次使用按用户指定默认参数初始化
-            config.preAX = 85; config.preAY = 92
-            config.preAIntervalMs = 120; config.preACount = 35
-            config.triggerX = 50; config.triggerY = 62
-            config.actionX = 85; config.actionY = 92
-            config.globalClickGapSec = 0; config.intervalSec = 0.5
-            config.clickIntervalMs = 200; config.clickTimes = 2
-            config.trigClickTimes = 5; config.trigClickIntervalMs = 100
-            config.trigGapSec = 0; config.trigIntervalSec = 0.5
-            config.cooldownSec = 0
-            config.tapTriggerOnRefresh = true
+            applyClickParamsToConfig(ClickParamsOnly.iPhone13Default)
         }
         // 一次性把旧默认 5 次迁移到新默认 35 次（用户若改过其他次数则保留）
         if !UserDefaults.standard.bool(forKey: "preACountDefault35MigratedV1") {
@@ -153,6 +139,13 @@ final class LiveOCRSyncHub: ObservableObject {
            let parr = try? JSONDecoder().decode([SavedParamPreset].self, from: pdata) {
             savedParamPresets = parr
         }
+        // 确保命名方案列表里存在 iphone13 方案（没有则用新的默认 iphone13 参数种入）
+        if !savedParamPresets.contains(where: { $0.name == "iphone13" }) {
+            savedParamPresets.insert(SavedParamPreset(params: ClickParamsOnly.iPhone13Default, name: "iphone13"), at: 0)
+            persistParamPresetsList()
+        }
+        // 启动自动识别手机型号：iPhone13 系列且开关开启时自动套用 iphone13 参数（绝不自动开始点击）
+        applyIPhone13PresetIfApplicable(isStartup: true)
         keepAliveEnabled = UserDefaults.standard.object(forKey: "liveOCRKeepAliveEnabled") as? Bool ?? true
 
         // 恢复上次猫眼校准的偏移量（沿用校准后的时间基准）
@@ -177,6 +170,15 @@ final class LiveOCRSyncHub: ObservableObject {
 
     func attachBLE(_ ble: BLEController) {
         bleRef = ble
+        // 每次冷启动自动校准一次猫眼时间（延迟 1.5s 等网络栈就绪，不影响定时提前量）
+        if !didScheduleStartupAutoCalib {
+            didScheduleStartupAutoCalib = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self = self else { return }
+                self.timeCalibStatus = "启动自动校准：正在连接猫眼时间校准服务器…"
+                self.calibrateWithMaoyan()
+            }
+        }
         // 让 BLE 对时（TIME）直接对准猫眼校准后的时间轴
         ble.externalClockProvider = { [weak self] in
             guard let self = self else { return Date().timeIntervalSince1970 * 1000.0 }
@@ -609,6 +611,48 @@ final class LiveOCRSyncHub: ObservableObject {
         rules.removeAll { $0.id == id }
     }
 
+    private func applyClickParamsToConfig(_ p: ClickParamsOnly) {
+        config.preAX = p.preAX; config.preAY = p.preAY
+        config.preAIntervalMs = p.preAIntervalMs; config.preACount = p.preACount
+        config.triggerX = p.triggerX; config.triggerY = p.triggerY
+        config.actionX = p.actionX; config.actionY = p.actionY
+        config.globalClickGapSec = p.globalClickGapSec
+        config.intervalSec = max(0.05, min(10, p.intervalSec))
+        config.clickIntervalMs = p.clickIntervalMs; config.clickTimes = p.clickTimes
+        config.tapTriggerOnRefresh = p.tapTrigger
+        config.trigClickTimes = p.trigClickTimes ?? 2
+        config.trigClickIntervalMs = p.trigClickIntervalMs ?? 100
+        config.trigGapSec = p.trigGapSec ?? 0
+        config.trigIntervalSec = config.intervalSec // 识屏间隔统一
+    }
+
+    func setAutoIPhone13PresetEnabled(_ on: Bool) {
+        autoIPhone13PresetEnabled = on
+        UserDefaults.standard.set(on, forKey: "autoApplyIPhone13Preset")
+        if on {
+            applyIPhone13PresetIfApplicable(isStartup: false)
+        } else {
+            phoneAutoPresetNote = "已关闭自动套用 iphone13 参数（当前参数保持不动）"
+        }
+    }
+
+    private func applyIPhone13PresetIfApplicable(isStartup: Bool) {
+        guard autoIPhone13PresetEnabled else {
+            phoneAutoPresetNote = "识别手机：" + phoneModelInfoText + "（自动套用已关）"
+            return
+        }
+        guard DeviceModelHelper.isIPhone13Family else {
+            phoneAutoPresetNote = "本机为 " + DeviceModelHelper.marketingName + "，非 iPhone13，使用通用参数"
+            return
+        }
+        let preset = savedParamPresets.first(where: { $0.name == "iphone13" })?.params ?? ClickParamsOnly.iPhone13Default
+        applyClickParamsToConfig(preset)
+        if let d = try? JSONEncoder().encode(currentClickParamsSnapshot()) {
+            UserDefaults.standard.set(d, forKey: paramsOnlyKey)
+        }
+        phoneAutoPresetNote = (isStartup ? "启动识别到 iPhone13：" : "已识别 iPhone13：") + "自动使用「iphone13」参数（仅套参数未开点击）"
+    }
+
     private func currentClickParamsSnapshot() -> ClickParamsOnly {
         return ClickParamsOnly(
             preAX: config.effectivePreAX, preAY: config.effectivePreAY,
@@ -621,7 +665,7 @@ final class LiveOCRSyncHub: ObservableObject {
             trigClickTimes: config.effectiveTrigClickTimes,
             trigClickIntervalMs: config.effectiveTrigClickIntervalMs,
             trigGapSec: config.effectiveTrigGapSec,
-            trigIntervalSec: config.effectiveTrigIntervalSec
+            trigIntervalSec: config.intervalSec
         )
     }
 
