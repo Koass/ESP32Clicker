@@ -129,7 +129,7 @@ struct LiveOCRConfig: Codable {
 
     var effectiveTriggerX: Double { min(100.0, max(0.0, triggerX ?? 50.0)) }
     var effectiveTriggerY: Double { min(100.0, max(0.0, triggerY ?? 62.0)) }
-    var effectiveTrigClickTimes: Int { max(1, min(20, trigClickTimes ?? 2)) }
+    var effectiveTrigClickTimes: Int { max(1, min(20, trigClickTimes ?? 4)) }
     var effectiveTrigClickIntervalMs: Int { max(50, min(2000, trigClickIntervalMs ?? 100)) }
     var effectiveTrigGapSec: Double { max(0.0, min(60.0, trigGapSec ?? 0)) }
     var effectiveTrigIntervalSec: Double { max(0.05, min(10.0, trigIntervalSec ?? intervalSec)) }
@@ -706,14 +706,14 @@ enum DeviceModelHelper {
 }
 
 extension ClickParamsOnly {
-    /// iphone13 默认参数方案：统一识屏间隔 0.2s、触发 2 下×100ms、目标 1 下×200ms
+    /// iphone13 默认参数方案：统一识屏间隔 0.2s、触发 4 下×100ms、目标 2 下×200ms、最小间隔均0s
     static var iPhone13Default: ClickParamsOnly {
         return ClickParamsOnly(
             preAX: 85, preAY: 92, preAIntervalMs: 120, preACount: 35,
             triggerX: 50, triggerY: 62, actionX: 85, actionY: 92,
             globalClickGapSec: 0, intervalSec: 0.2,
-            clickIntervalMs: 200, clickTimes: 1, tapTrigger: true,
-            trigClickTimes: 2, trigClickIntervalMs: 100, trigGapSec: 0, trigIntervalSec: 0.2
+            clickIntervalMs: 200, clickTimes: 2, tapTrigger: true,
+            trigClickTimes: 4, trigClickIntervalMs: 100, trigGapSec: 0, trigIntervalSec: 0.2
         )
     }
 }

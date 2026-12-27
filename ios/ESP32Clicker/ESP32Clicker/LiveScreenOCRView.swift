@@ -139,8 +139,13 @@ final class LiveOCRSyncHub: ObservableObject {
            let parr = try? JSONDecoder().decode([SavedParamPreset].self, from: pdata) {
             savedParamPresets = parr
         }
-        // 确保命名方案列表里存在 iphone13 方案（没有则用新的默认 iphone13 参数种入）
-        if !savedParamPresets.contains(where: { $0.name == "iphone13" }) {
+        // iphone13 默认参数升级为 触发4下×100ms/间隔0s、目标2下×200ms/间隔0s（一次性覆盖旧 iphone13 默认方案一次）
+        if !UserDefaults.standard.bool(forKey: "iphone13Preset4x2MigratedV1") {
+            savedParamPresets.removeAll { $0.name == "iphone13" }
+            savedParamPresets.insert(SavedParamPreset(params: ClickParamsOnly.iPhone13Default, name: "iphone13"), at: 0)
+            UserDefaults.standard.set(true, forKey: "iphone13Preset4x2MigratedV1")
+            persistParamPresetsList()
+        } else if !savedParamPresets.contains(where: { $0.name == "iphone13" }) {
             savedParamPresets.insert(SavedParamPreset(params: ClickParamsOnly.iPhone13Default, name: "iphone13"), at: 0)
             persistParamPresetsList()
         }
@@ -620,7 +625,7 @@ final class LiveOCRSyncHub: ObservableObject {
         config.intervalSec = max(0.05, min(10, p.intervalSec))
         config.clickIntervalMs = p.clickIntervalMs; config.clickTimes = p.clickTimes
         config.tapTriggerOnRefresh = p.tapTrigger
-        config.trigClickTimes = p.trigClickTimes ?? 2
+        config.trigClickTimes = p.trigClickTimes ?? 4
         config.trigClickIntervalMs = p.trigClickIntervalMs ?? 100
         config.trigGapSec = p.trigGapSec ?? 0
         config.trigIntervalSec = config.intervalSec // 识屏间隔统一
