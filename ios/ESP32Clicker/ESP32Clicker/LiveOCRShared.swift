@@ -677,6 +677,10 @@ enum DeviceModelHelper {
         }
     }
 
+    static var isIPad: Bool {
+        return machineIdentifier.hasPrefix("iPad")
+    }
+
     static var isIPhone13Family: Bool {
         let m = machineIdentifier
         // iPhone14,5 = iPhone 13；14,2 = 13 Pro；14,3 = 13 Pro Max；14,4 = 13 mini
@@ -701,11 +705,15 @@ enum DeviceModelHelper {
         let m = machineIdentifier
         if let n = map[m] { return n }
         if m.hasPrefix("iPhone") { return "iPhone（" + m + "）" }
+        if m.hasPrefix("iPad") { return "iPad（" + m + "）" }
         return m.isEmpty ? "未知设备" : m
     }
 }
 
 extension ClickParamsOnly {
+    /// ipad 默认参数方案：与 iphone13 默认完全一致（可单独修改保存覆盖）
+    static var iPadDefault: ClickParamsOnly { return ClickParamsOnly.iPhone13Default }
+
     /// iphone13 默认参数方案：统一识屏间隔 0.2s、触发 4 下×100ms、目标 2 下×200ms、最小间隔均0s
     static var iPhone13Default: ClickParamsOnly {
         return ClickParamsOnly(

@@ -47,6 +47,7 @@ final class LiveOCRSyncHub: ObservableObject {
     @Published var phoneModelInfoText: String = ""
     @Published var phoneAutoPresetNote: String = ""
     @Published var autoIPhone13PresetEnabled: Bool = true
+    @Published var autoIPadPresetEnabled: Bool = true
     private var didScheduleStartupAutoCalib = false
     @Published var paramSavedNote: String = ""
     @Published var textSavedNote: String = ""
@@ -93,6 +94,7 @@ final class LiveOCRSyncHub: ObservableObject {
     private init() {
         self.config = LiveOCRConfig()
         autoIPhone13PresetEnabled = UserDefaults.standard.object(forKey: "autoApplyIPhone13Preset") as? Bool ?? true
+        autoIPadPresetEnabled = UserDefaults.standard.object(forKey: "autoApplyIPadPreset") as? Bool ?? true
         phoneModelInfoText = DeviceModelHelper.marketingName + "（" + DeviceModelHelper.machineIdentifier + "）"
         // 1) 只加载点击参数（不含任何触发词/目标词）
         if let pdata = UserDefaults.standard.data(forKey: paramsOnlyKey),
@@ -149,8 +151,13 @@ final class LiveOCRSyncHub: ObservableObject {
             savedParamPresets.insert(SavedParamPreset(params: ClickParamsOnly.iPhone13Default, name: "iphone13"), at: 0)
             persistParamPresetsList()
         }
-        // 启动自动识别手机型号：iPhone13 系列且开关开启时自动套用 iphone13 参数（绝不自动开始点击）
-        applyIPhone13PresetIfApplicable(isStartup: true)
+        // 确保命名方案列表里有 ipad 方案（初始值与 iphone13 默认一致；若已存在不覆盖用户自定义）
+        if !savedParamPresets.contains(where: { $0.name == "ipad" }) {
+            savedParamPresets.insert(SavedParamPreset(params: ClickParamsOnly.iPadDefault, name: "ipad"), at: 0)
+            persistParamPresetsList()
+        }
+        // 启动自动识别设备型号：iPad / iPhone13 且各自开关开启时自动套用对应参数（绝不自动开始点击）
+        applyAutoPresetForCurrentDevice(isStartup: true)
         keepAliveEnabled = UserDefaults.standard.object(forKey: "liveOCRKeepAliveEnabled") as? Bool ?? true
 
         // 恢复上次猫眼校准的偏移量（沿用校准后的时间基准）
@@ -635,27 +642,51 @@ final class LiveOCRSyncHub: ObservableObject {
         autoIPhone13PresetEnabled = on
         UserDefaults.standard.set(on, forKey: "autoApplyIPhone13Preset")
         if on {
-            applyIPhone13PresetIfApplicable(isStartup: false)
+            applyAutoPresetForCurrentDevice(isStartup: false)
         } else {
             phoneAutoPresetNote = "已关闭自动套用 iphone13 参数（当前参数保持不动）"
         }
     }
 
-    private func applyIPhone13PresetIfApplicable(isStartup: Bool) {
-        guard autoIPhone13PresetEnabled else {
-            phoneAutoPresetNote = "识别手机：" + phoneModelInfoText + "（自动套用已关）"
-            return
+    func setAutoIPadPresetEnabled(_ on: Bool) {
+        autoIPadPresetEnabled = on
+        UserDefaults.standard.set(on, forKey: "autoApplyIPadPreset")
+        if on {
+            applyAutoPresetForCurrentDevice(isStartup: false)
+        } else {
+            phoneAutoPresetNote = "已关闭自动套用 ipad 参数（当前参数保持不动）"
         }
-        guard DeviceModelHelper.isIPhone13Family else {
-            phoneAutoPresetNote = "本机为 " + DeviceModelHelper.marketingName + "，非 iPhone13，使用通用参数"
-            return
-        }
-        let preset = savedParamPresets.first(where: { $0.name == "iphone13" })?.params ?? ClickParamsOnly.iPhone13Default
+    }
+
+    private func applyNamedPresetByName(_ presetName: String, fallback: ClickParamsOnly) {
+        let preset = savedParamPresets.first(where: { $0.name == presetName })?.params ?? fallback
         applyClickParamsToConfig(preset)
         if let d = try? JSONEncoder().encode(currentClickParamsSnapshot()) {
             UserDefaults.standard.set(d, forKey: paramsOnlyKey)
         }
-        phoneAutoPresetNote = (isStartup ? "启动识别到 iPhone13：" : "已识别 iPhone13：") + "自动使用「iphone13」参数（仅套参数未开点击）"
+    }
+
+    private func applyAutoPresetForCurrentDevice(isStartup: Bool) {
+        let prefix = isStartup ? "启动识别到 " : "已识别 "
+        if DeviceModelHelper.isIPad {
+            guard autoIPadPresetEnabled else {
+                phoneAutoPresetNote = "识别设备为 iPad（自动套用 ipad 参数已关闭）"
+                return
+            }
+            applyNamedPresetByName("ipad", fallback: ClickParamsOnly.iPadDefault)
+            phoneAutoPresetNote = prefix + "iPad：自动使用「ipad」参数（仅套参数未开点击）"
+            return
+        }
+        if DeviceModelHelper.isIPhone13Family {
+            guard autoIPhone13PresetEnabled else {
+                phoneAutoPresetNote = "识别设备为 iPhone13（自动套用 iphone13 参数已关闭）"
+                return
+            }
+            applyNamedPresetByName("iphone13", fallback: ClickParamsOnly.iPhone13Default)
+            phoneAutoPresetNote = prefix + "iPhone13：自动使用「iphone13」参数（仅套参数未开点击）"
+            return
+        }
+        phoneAutoPresetNote = "识别设备为 " + DeviceModelHelper.marketingName + "，非 iPhone13/iPad 指定机型，保持当前通用参数"
     }
 
     private func currentClickParamsSnapshot() -> ClickParamsOnly {

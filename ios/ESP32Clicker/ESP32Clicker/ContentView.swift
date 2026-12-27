@@ -510,8 +510,29 @@ struct HomeMergedView: View {
     private var sectionParams: some View {
         Section {
             Group {
-                Text("识别手机：" + hub.phoneModelInfoText).font(.caption2).foregroundColor(.secondary)
+                Text("识别设备：" + hub.phoneModelInfoText).font(.caption2).foregroundColor(.secondary)
                 Toggle("识别到 iPhone13 自动套用 iphone13 参数", isOn: Binding(get: { hub.autoIPhone13PresetEnabled }, set: { hub.setAutoIPhone13PresetEnabled($0) })).font(.caption2)
+                Toggle("识别到 iPad 自动套用 ipad 参数", isOn: Binding(get: { hub.autoIPadPresetEnabled }, set: { hub.setAutoIPadPresetEnabled($0) })).font(.caption2)
+                Text("一键切换方案（也可下方输入名字另存）：").font(.caption2).foregroundColor(.secondary)
+                if !self.namedParamPresets.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(self.namedParamPresets) { item in
+                                Button(action: {
+                                    self.presetNameText = item.name ?? ""
+                                    self.applyParams(item.params)
+                                    hub.paramSavedNote = "已一键读取参数方案「" + (item.name ?? item.savedAt) + "」"
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "bolt.fill").font(.caption2)
+                                        Text(item.name ?? item.savedAt).font(.caption)
+                                    }.padding(.horizontal, 8).padding(.vertical, 4)
+                                }.buttonStyle(.borderedProminent).tint(.blue)
+                            }
+                        }
+                    }
+                }
+                Text(hub.paramSavedNote).font(.caption2).foregroundColor(.green).lineLimit(2)
                 if !hub.phoneAutoPresetNote.isEmpty {
                     Text(hub.phoneAutoPresetNote).font(.caption2).foregroundColor(.blue).lineLimit(2)
                 }
@@ -568,25 +589,6 @@ struct HomeMergedView: View {
                         }.font(.caption).buttonStyle(.borderedProminent)
                         Spacer()
                     }
-                    if !self.namedParamPresets.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(self.namedParamPresets) { item in
-                                    Button(action: {
-                                        self.presetNameText = item.name ?? ""
-                                        self.applyParams(item.params)
-                                        hub.paramSavedNote = "已一键读取参数方案「" + (item.name ?? item.savedAt) + "」"
-                                    }) {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "bolt.fill").font(.caption2)
-                                            Text(item.name ?? item.savedAt).font(.caption)
-                                        }.padding(.horizontal, 8).padding(.vertical, 4)
-                                    }.buttonStyle(.borderedProminent).tint(.blue)
-                                }
-                            }
-                        }
-                    }
-                    Text(hub.paramSavedNote).font(.caption2).foregroundColor(.green)
                     DisclosureGroup("已保存的参数方案 (\(hub.savedParamPresets.count))", isExpanded: $showParamsList) {
                         ForEach(hub.savedParamPresets) { item in
                             VStack(alignment: .leading, spacing: 3) {
