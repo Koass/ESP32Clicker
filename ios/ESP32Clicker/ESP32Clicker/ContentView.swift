@@ -455,6 +455,7 @@ struct HomeMergedView: View {
                 Text("点蓝钮开屏幕抓屏（纯单A模式不用开）").font(.caption2)
             }
             Toggle("后台保活（切 App 持续点击）", isOn: Binding(get: { hub.keepAliveEnabled }, set: { hub.setKeepAlive($0) })).font(.caption)
+            Text("单机独占：板子同一时间只连 1 台设备（先到先得）。想换另一台设备用时，在旧设备点「断开」即可自动交接给另一台。").font(.caption2).foregroundColor(.secondary).lineLimit(3)
             Toggle("按音量-键紧急停止脚本", isOn: Binding(get: { hub.volumeStopEnabled }, set: { hub.setVolumeStop($0) })).font(.caption)
             if hub.volumeStopEnabled {
                 VStack(alignment: .leading, spacing: 2) {

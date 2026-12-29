@@ -805,16 +805,15 @@ class ServerCallbacks : public NimBLEServerCallbacks {
   }
 
   void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
-    // 最多允许 2 条连接（手机 HID+NUS 共用 1 条 + 1 条重连余量），多余连接立即拒绝防 DoS 占位
-    if (pServer->getConnectedCount() > 2) {
-      Serial.println("[BLE] 连接数超限，主动断开多余连接");
+    // 单机独占模式：同一时间只允许 1 台设备（如一台手机或一台 iPad）连接，先到先得。
+    // 已有连接时第 2 台立即拒绝断开，防止两台手机/iPad 同时连接抢光标和互相 STOP。
+    if (pServer->getConnectedCount() > 1) {
+      Serial.println("[BLE] 已有设备独占连接中，拒绝第 2 台设备接入");
       pServer->disconnect(connInfo);
       return;
     }
-    Serial.println("[BLE] 有设备连接");
-    if (pServer->getConnectedCount() < 2) {
-      NimBLEDevice::startAdvertising();
-    }
+    Serial.println("[BLE] 第 1 台设备已连接：立即停广播进入独占模式");
+    NimBLEDevice::stopAdvertising();
   }
 
   void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
@@ -825,8 +824,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
       g_rxBuffer = "";
       g_qW = 0; g_qR = 0;
       taskEXIT_CRITICAL(&g_qMux);
-    }
-    if (pServer->getConnectedCount() < 2) {
+      // 全部断开后才恢复广播，允许另一台设备自动接入
       NimBLEDevice::startAdvertising();
     }
   }
@@ -897,7 +895,7 @@ void setup() {
   delay(200);
   pinMode(BOOT_PIN, INPUT_PULLUP);
 
-  Serial.println("=== ESP32-C3 HID Clicker v2.6.4 启动（免PIN自动配对，非阻塞队列安全版） ===");
+  Serial.println("=== ESP32-C3 HID Clicker v2.6.5 启动（单设备独占连接+免PIN自动配对版） ===");
 
   // 若镜像已被刷机脚本写入随机名则用随机名，否则回退默认名
   String baked = String(g_bakedBleName);
