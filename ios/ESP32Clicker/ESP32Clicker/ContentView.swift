@@ -16,16 +16,19 @@ struct HomeMergedView: View {
     @EnvironmentObject var ble: BLEController
     @ObservedObject private var hub = LiveOCRSyncHub.shared
 
-    // 执行模式：0=先单A再实时找字，1=只点单A（纯单A），2=只实时找字
+    // 执行模式：1=单点（原纯单A），2=只实时找字，3=并行单点（原并行点A）
     @State private var execMode: Int = 3
 
-    @State private var targetHour: String = "05"
+    @State private var targetHour: String = "00"
     @State private var targetMin: String = "00"
     @State private var targetSec: String = "00"
     @State private var targetMs: String = "0"
+    @State private var didInitDefaultTargetTime = false
     @State private var earlyMsText: String = "700"
     @State private var ifPassedTomorrow: Bool = true
     @State private var countAutoFire: Bool = true
+    @State private var pendingDeletePreset: SavedParamPreset? = nil
+    @State private var showDeletePresetConfirm = false
 
     // 触发词与目标词文字（只属于「保存文字 / 读取文字」）
     @State private var trigText: String = "刷新"
@@ -90,10 +93,12 @@ struct HomeMergedView: View {
 
     private func nextTopOfHour() -> Date {
         let now = hub.calibratedDate()
-        if let d = Calendar.current.nextDate(after: now, matching: DateComponents(minute: 0, second: 0), matchingPolicy: .nextTime) {
+        if let d = Calendar.current.nextDate(after: now, matching: DateComponents(minute: 0, second: 0, nanosecond: 0), matchingPolicy: .nextTime, direction: .forward) {
             return d
         }
-        return now.addingTimeInterval(3600)
+        let comps = Calendar.current.dateComponents([.year, .month, .day, .hour], from: now)
+        let startOfHour = Calendar.current.date(from: comps) ?? now
+        return startOfHour.addingTimeInterval(3600)
     }
 
     private func intFrom(_ t: String, fallback: Int, minV: Int, maxV: Int) -> Int {
@@ -204,13 +209,11 @@ struct HomeMergedView: View {
     private func modeHintText() -> String {
         switch execMode {
         case 1:
-            return "当前：只点单A（纯单A）。定时开始会提前预装进 ESP32，到点板子直接按下（次数0=无限）。"
+            return "当前：单点。定时开始会提前预装进 ESP32，到点板子直接按下（次数0=无限），无需开抓屏。"
         case 2:
-            return "当前：纯实时找字，跳过单A，到点直接识别点击（需先开抓屏）。"
-        case 3:
-            return "当前：并行点A极速切换——先一直点A（期间连续识别不吃0.5s间隔），命中目标立即停A并以FASTAT约10ms首按交给OCR，切换后下方显示实测毫秒数。"
+            return "当前：纯实时找字——跳过单点，到点直接识别点击（需先点右上角蓝钮开抓屏）。"
         default:
-            return "当前：先A后实时——定时时第一步单A预装进 ESP32 准点按下，点完自动进入实时找字（需先开抓屏）。"
+            return "当前：并行单点极速切换——先一直点A（期间连续识别），命中目标立即停A并以FASTAT极速交给OCR，切换后下方显示实测毫秒数。"
         }
     }
 
@@ -219,7 +222,7 @@ struct HomeMergedView: View {
         collectWords()
         guard ble.isChannelReady else {
             ble.startScanning()
-            hub.manualSyncResult = "正在自动连接鼠标蓝牙，稍候再试（也可点上方「自动连接」）"
+            hub.manualSyncResult = "正在自动连接鼠标蓝牙，稍候再试（也可点第1区「自动连接」）"
             return
         }
         let localNowMs = Date().timeIntervalSince1970 * 1000.0
@@ -256,7 +259,7 @@ struct HomeMergedView: View {
                     hub.config.preAEnabled = false
                     hub.beginParallelSession()
                     hub.armLiveNow(mode: 2, delaySec: 0, targetActualMs: armLocalTargetMs, burstCmd: nil, burstEnabled: false)
-                    hub.manualSyncResult = "已预装：到点先一直点 A，OCR 命中目标后自动停 A 并切换 OCR"
+                    hub.manualSyncResult = "并行单点已预装：到点先一直点 A，OCR 命中目标后自动停 A 并切换 OCR"
                     return
                 }
             }
@@ -266,7 +269,7 @@ struct HomeMergedView: View {
             hub.config.parallelMode = true
             hub.config.preAEnabled = false
             hub.armLiveNow(mode: 0, delaySec: 0, targetActualMs: armLocalTargetMs, burstCmd: nil, burstEnabled: false)
-            hub.manualSyncResult = "已开始：先一直点 A（含识别间隙），命中目标后自动停 A 切到 OCR"
+            hub.manualSyncResult = "并行单点已开始：先一直点 A（含识别间隙），命中目标后自动停 A 切到 OCR"
         } else if execMode == 1 {
             let cnt = intFrom(preCountText, fallback: 35, minV: 0, maxV: 100000)
             let iv = intFrom(aIvText, fallback: 120, minV: 30, maxV: 10000)
@@ -288,32 +291,6 @@ struct HomeMergedView: View {
             } else {
                 hub.startPureSingleA(x: x, y: y, intervalMs: iv, times: cnt)
             }
-        } else if execMode == 0 {
-            let preCnt = max(1, intFrom(preCountText, fallback: 35, minV: 0, maxV: 100000))
-            let preIv = intFrom(aIvText, fallback: 120, minV: 30, maxV: 10000)
-            let px = doubleFrom(axText, fallback: 85, minV: 0, maxV: 100)
-            let py = doubleFrom(ayText, fallback: 92, minV: 0, maxV: 100)
-            hub.config.preAEnabled = true
-            hub.config.preACount = preCnt
-            hub.config.preAIntervalMs = preIv
-            hub.config.preAX = px
-            hub.config.preAY = py
-            let remainMs = Double(targetMsVal) - hub.calibratedNowEpochMs()
-            if timed && remainMs > 1800 {
-                // 第一步单A预装到 ESP32 准点按下；扩展等单A跑完后再进入实时找字
-                if hub.preloadExactJobOnESP32(targetMaoyanMs: targetMsVal, intervalMs: preIv, times: preCnt, x: px, y: py) {
-                    hub.config.externalPreATiming = true
-                    hub.config.preAEnabled = true
-                    hub.armLiveNow(mode: 2, delaySec: 0, targetActualMs: armLocalTargetMs, burstCmd: nil, burstEnabled: false)
-                    return
-                }
-            }
-            ble.stopAutoClick()
-            hub.config.externalPreATiming = false
-            hub.armLiveNow(mode: timed ? 2 : 0, delaySec: 0, targetActualMs: armLocalTargetMs, burstCmd: nil, burstEnabled: true)
-            hub.config.preAEnabled = true
-            hub.config.externalPreATiming = false
-            hub.pushNow()
         } else {
             ble.stopAutoClick()
             hub.config.preAEnabled = false
@@ -348,26 +325,66 @@ struct HomeMergedView: View {
         "A(\(fmtNum(p.preAX)),\(fmtNum(p.preAY))) iv\(p.preAIntervalMs)ms×\(p.preACount)  触(\(fmtNum(p.triggerX)),\(fmtNum(p.triggerY)))  目(\(fmtNum(p.actionX)),\(fmtNum(p.actionY)))"
     }
 
+    private var formContent: some View {
+        Form {
+            sectionTime
+            sectionPrepare
+            sectionWords
+            sectionParams
+            sectionStopStatus
+        }
+    }
+
+    private var captureToolbarButton: some View {
+        HStack(spacing: 6) {
+            SystemBroadcastPickerBox()
+                .frame(width: 50, height: 40)
+                .background(Color.blue)
+                .cornerRadius(10)
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.blue.opacity(0.5), lineWidth: 1))
+            VStack(alignment: .leading, spacing: 1) {
+                Text("点蓝钮").font(.system(size: 11, weight: .bold))
+                Text("开抓屏").font(.system(size: 11, weight: .bold))
+            }
+            .foregroundColor(.blue)
+        }
+    }
+
     var body: some View {
         NavigationView {
-            Form {
-                sectionTime
-                sectionPrepare
-                sectionWords
-                sectionParams
-                sectionStopStatus
+            ZStack {
+                Color(UIColor.systemGroupedBackground).ignoresSafeArea()
+                formContent
+                    .frame(maxWidth: 860)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .navigationTitle("点击助手")
+            .navigationBarTitleDisplayMode(.large)
             .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    captureToolbarButton
+                }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
-                    Button("完成（收起键盘）") { hub.hideKeyboard() }
+                    Button("完成（收起键盘）") { hub.hideKeyboard() }.buttonStyle(.bordered)
                 }
             }
             .alert("时间设置有误", isPresented: $showAlert) {
                 Button("好", role: .cancel) {}
             } message: {
                 Text("请检查目标时分秒输入。")
+            }
+            .confirmationDialog("确定删除这个已保存的参数方案吗？", isPresented: $showDeletePresetConfirm, titleVisibility: .visible) {
+                Button("删除方案", role: .destructive) {
+                    if let item = self.pendingDeletePreset {
+                        hub.deleteParamPreset(item)
+                        hub.paramSavedNote = "已删除方案「" + item.displayTitle + "」"
+                    }
+                    self.pendingDeletePreset = nil
+                }
+                Button("取消", role: .cancel) { self.pendingDeletePreset = nil }
+            } message: {
+                Text(self.pendingDeletePreset?.displayTitle ?? "")
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())
@@ -376,6 +393,12 @@ struct HomeMergedView: View {
             trigText = hub.config.triggerWordsText ?? "刷新"
             targetText = hub.config.targetWordsText ?? "立即支付"
             syncTextFieldsFromConfig()
+            if !didInitDefaultTargetTime {
+                didInitDefaultTargetTime = true
+                setTargetDate(nextTopOfHour())
+                targetMs = "0"
+                ifPassedTomorrow = true
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("LiveOCRPresetAutoApplied"))) { _ in
             // 仅在自动套用方案真正发生时同步一次输入框，绝不监听 config 每次变动覆盖用户打字
@@ -385,7 +408,18 @@ struct HomeMergedView: View {
 
     @ViewBuilder
     private var sectionTime: some View {
-        Section(header: Text("1. 定时开始与时间校对（最上方）")) {
+        Section(header: Text("1. 自动连接、定时开始与时间校对")) {
+            Group {
+                HStack(spacing: 8) {
+                    Circle().fill(ble.isChannelReady ? Color.green : Color.orange).frame(width: 9, height: 9)
+                    Text(ble.isChannelReady ? ("已连接：" + ble.connectedDeviceName) : (ble.isBluetoothReady ? "自动连接鼠标中…" : "请先开启蓝牙")).font(.subheadline).lineLimit(1)
+                    Spacer()
+                    Button(ble.isChannelReady ? "断开" : "自动连接") {
+                        if ble.isChannelReady { ble.disconnect() } else { ble.startScanning() }
+                    }.font(.caption).buttonStyle(.borderedProminent)
+                }.disabled(!ble.isBluetoothReady)
+                Text("单机独占：同一时间只连 1 台设备。换另一台用时，在旧设备点「断开」即可自动交接。").font(.caption2).foregroundColor(.secondary).lineLimit(2)
+            }
             TimelineView(.periodic(from: Date(), by: 0.05)) { _ in
                 VStack(alignment: .leading, spacing: 2) {
                     Text((self.hub.isTimeCalibrated ? "现在（猫眼校准）：" : "现在（本机时间）：") + Self.fmt(self.hub.calibratedDate()))
@@ -397,7 +431,7 @@ struct HomeMergedView: View {
                 HStack(spacing: 8) {
                     Button(hub.timeCalibRunning ? "正在校对…" : "猫眼时间校对") { hub.calibrateWithMaoyan() }
                         .font(.caption).buttonStyle(.borderedProminent).disabled(hub.timeCalibRunning)
-                    Text("校准后定时、倒计时全部按猫眼时间走").font(.caption2).foregroundColor(.secondary)
+                    Text("启动10秒后自动校对；定时全按猫眼时间").font(.caption2).foregroundColor(.secondary)
                 }
                 Text(hub.timeCalibStatus)
                     .font(.caption2)
@@ -424,10 +458,9 @@ struct HomeMergedView: View {
                 Toggle("点倒计时按钮后自动执行", isOn: $countAutoFire).font(.caption2)
             }
             Picker("执行模式", selection: $execMode) {
-                Text("先A后实时").tag(0)
-                Text("纯单A").tag(1)
+                Text("单点").tag(1)
                 Text("纯实时").tag(2)
-                Text("并行点A").tag(3)
+                Text("并行单点").tag(3)
             }.pickerStyle(.segmented)
             HStack(spacing: 8) {
                 Button("定时开始") { startByMode(timed: true) }.font(.subheadline).buttonStyle(.borderedProminent)
@@ -441,21 +474,12 @@ struct HomeMergedView: View {
 
     @ViewBuilder
     private var sectionPrepare: some View {
-        Section(header: Text("2. 连接与抓屏准备（自动连接）")) {
+        Section(header: Text("2. 抓屏状态、后台保活与紧急停止")) {
             HStack(spacing: 8) {
-                Circle().fill(ble.isChannelReady ? Color.green : Color.orange).frame(width: 9, height: 9)
-                Text(ble.isChannelReady ? ("已连接：" + ble.connectedDeviceName) : "自动连接鼠标中…").font(.subheadline).lineLimit(1)
-                Spacer()
-                Button(ble.isChannelReady ? "断开" : "自动连接") {
-                    if ble.isChannelReady { ble.disconnect() } else { ble.startScanning() }
-                }.font(.caption).buttonStyle(.borderedProminent)
-            }.disabled(!ble.isBluetoothReady)
-            HStack {
-                SystemBroadcastPickerBox().frame(width: 42, height: 42)
-                Text("点蓝钮开屏幕抓屏（纯单A模式不用开）").font(.caption2)
+                Circle().fill(captureActiveNow ? Color.green : Color.gray).frame(width: 8, height: 8)
+                Text(captureActiveNow ? "屏幕抓屏运行中" : "抓屏未开启：点右上角大标题旁蓝钮开启（单点模式不用开）").font(.caption2).foregroundColor(.secondary).lineLimit(2)
             }
             Toggle("后台保活（切 App 持续点击）", isOn: Binding(get: { hub.keepAliveEnabled }, set: { hub.setKeepAlive($0) })).font(.caption)
-            Text("单机独占：板子同一时间只连 1 台设备（先到先得）。想换另一台设备用时，在旧设备点「断开」即可自动交接给另一台。").font(.caption2).foregroundColor(.secondary).lineLimit(3)
             Toggle("按音量-键紧急停止脚本", isOn: Binding(get: { hub.volumeStopEnabled }, set: { hub.setVolumeStop($0) })).font(.caption)
             if hub.volumeStopEnabled {
                 VStack(alignment: .leading, spacing: 2) {
@@ -466,6 +490,11 @@ struct HomeMergedView: View {
                 }
             }
         }
+    }
+
+    private var captureActiveNow: Bool {
+        if let age = hub.statusObj.lastFrameAgeSec, age < 2.0 { return true }
+        return hub.bridgeOnline && (hub.statusObj.bleReady || hub.statusObj.ocrFrames > 0)
     }
 
     @ViewBuilder
@@ -493,16 +522,17 @@ struct HomeMergedView: View {
                 ForEach(hub.savedWords) { pair in
                     VStack(alignment: .leading, spacing: 3) {
                         Text("触发:" + pair.triggers + " ｜ 目标:" + pair.targets).font(.caption).lineLimit(2)
-                        HStack(spacing: 14) {
+                        HStack(spacing: 12) {
                             Button("读取") {
                                 self.trigText = pair.triggers
                                 self.targetText = pair.targets
                                 self.collectWords()
                                 hub.pushNow()
                                 hub.textSavedNote = "已读取这组文字"
-                            }.font(.caption2)
-                            Button("复制") { hub.copyToClipboard(pair.triggers + ", " + pair.targets) }.font(.caption2)
-                            Button("删除") { hub.deleteWordPair(pair) }.font(.caption2).foregroundColor(.red)
+                            }.font(.caption).buttonStyle(.borderedProminent)
+                            Button("复制") { hub.copyToClipboard(pair.triggers + ", " + pair.targets) }.font(.caption).buttonStyle(.bordered)
+                            Spacer()
+                            Button("删除") { hub.deleteWordPair(pair) }.font(.caption).buttonStyle(.bordered).tint(.red)
                         }
                     }
                 }
@@ -604,9 +634,13 @@ struct HomeMergedView: View {
                                     Button("读取此方案") {
                                         self.applyParams(item.params)
                                         if let nm = item.name { self.presetNameText = nm }
-                                        hub.paramSavedNote = "已读取参数方案「" + item.displayTitle + "」"
-                                    }.font(.caption2)
-                                    Button("删除") { hub.deleteParamPreset(item) }.font(.caption2).foregroundColor(.red)
+                                        hub.paramSavedNote = "已读取参数方案「" + item.displayTitle + "」（方案保留在列表中）"
+                                    }.font(.caption).buttonStyle(.borderedProminent)
+                                    Spacer()
+                                    Button("删除") {
+                                        self.pendingDeletePreset = item
+                                        self.showDeletePresetConfirm = true
+                                    }.font(.caption).buttonStyle(.bordered).tint(.red)
                                 }
                             }
                         }
@@ -727,14 +761,14 @@ struct DeviceLogView: View {
                     }
                     if ble.isChannelReady {
                         HStack {
-                            Button("断开连接") { ble.disconnect() }.foregroundColor(.red).font(.subheadline)
+                            Button("断开连接") { ble.disconnect() }.foregroundColor(.red).font(.subheadline).buttonStyle(.bordered)
                             Spacer()
-                            Button("重置蓝牙配对") { ble.clearPairingAndReset() }.font(.caption)
+                            Button("重置蓝牙配对") { ble.clearPairingAndReset() }.font(.caption).buttonStyle(.bordered)
                         }
                     } else {
                         Button(ble.isScanning ? "停止扫描" : "扫描并自动连接鼠标蓝牙") {
                             if ble.isScanning { ble.stopScan() } else { ble.startScanning() }
-                        }.disabled(!ble.isBluetoothReady)
+                        }.disabled(!ble.isBluetoothReady).buttonStyle(.borderedProminent)
                     }
                 }
 

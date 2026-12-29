@@ -203,12 +203,15 @@ final class LiveOCRSyncHub: ObservableObject {
 
     func attachBLE(_ ble: BLEController) {
         bleRef = ble
-        // 每次冷启动自动校准一次猫眼时间（延迟 1.5s 等网络栈就绪，不影响定时提前量）
+        // 每次冷启动延迟 10 秒再自动校准猫眼时间（给 App 与蓝牙启动留出充足时间，也可提前手动点校对）
         if !didScheduleStartupAutoCalib {
             didScheduleStartupAutoCalib = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            let calibTimeText = timeCalibStatus
+            timeCalibStatus = calibTimeText + "（启动 10 秒后将自动校对）"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) { [weak self] in
                 guard let self = self else { return }
-                self.timeCalibStatus = "启动自动校准：正在连接猫眼时间校准服务器…"
+                if self.timeCalibRunning { return }
+                self.timeCalibStatus = "启动延迟 10 秒自动校准：正在连接猫眼时间校准服务器…"
                 self.calibrateWithMaoyan()
             }
         }
@@ -625,7 +628,7 @@ final class LiveOCRSyncHub: ObservableObject {
         // 1. 停止板上的无限点 A 循环并去点目标/触发坐标（固件 startJob 顺序执行，不会打架）
         bleRef?.send("STOP")
         bleRef?.send("TAPAT \(tx) \(ty) \(safeTimes) \(safeIv)")
-        statusObj.lastAction = "并行点A：插点坐标(\(tx),\(ty)) x\(safeTimes)，随后自动接着点 A"
+        statusObj.lastAction = "并行单点：插点坐标(\(tx),\(ty)) x\(safeTimes)，随后自动接着点 A"
 
         // 2. 点完后恢复无限点 A（times=0 表示无限循环）
         let work = DispatchWorkItem { [weak self] in
@@ -847,7 +850,7 @@ final class LiveOCRSyncHub: ObservableObject {
         // 固件 startJob 自身会先停旧任务，直接发一条 AUTOAT 比先发 STOP 再发 AUTOAT 更快
         ble.startPositionAutoClick(xPercent: x, yPercent: y, intervalMs: intervalMs, times: times)
         let cntStr = times == 0 ? "无限循环" : String(times) + "次"
-        manualSyncResult = "纯单A已开始：(\(Int(x)),\(Int(y))) 间隔\(intervalMs)ms " + cntStr
+        manualSyncResult = "单点已开始：(\(Int(x)),\(Int(y))) 间隔\(intervalMs)ms " + cntStr
         statusObj.lastAction = manualSyncResult
     }
 
@@ -893,13 +896,13 @@ final class LiveOCRSyncHub: ObservableObject {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss.SSS"
         if delaySec <= 0.2 {
-            manualSyncResult = "已到点，立即开始纯单A"
+            manualSyncResult = "已到点，立即开始单点"
             startPureSingleA(x: x, y: y, intervalMs: intervalMs, times: times)
             return
         }
         config.autoClick = false
         pushNow()
-        manualSyncResult = "纯单A定时已设好（按校准后时间）：将于 " + f.string(from: fireDate) + " 开始"
+        manualSyncResult = "单点定时已设好（按校准后时间）：将于 " + f.string(from: fireDate) + " 开始"
         let t = Timer(timeInterval: delaySec, repeats: false) { [weak self] _ in
             guard let self = self else { return }
             self.pureATimer = nil
