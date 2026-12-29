@@ -506,7 +506,8 @@ final class LiveOCRSyncHub: ObservableObject {
         config.burstBeforeLive = burstEnabled
         config.initialBurstCmd = burstCmd
         config.burstDurationMs = burstDurationMs
-        config.armRequestId = Int(Date().timeIntervalSince1970 * 1000.0)
+        let nowMsId = Int(Date().timeIntervalSince1970 * 1000.0)
+        config.armRequestId = max(nowMsId, (config.armRequestId ?? 0) + 1) // 单调递增防同毫秒碰撞
         manualSyncResult = "正在下发开启计划..."
         pushNow()
     }
@@ -543,8 +544,14 @@ final class LiveOCRSyncHub: ObservableObject {
     }
 
     /// 处理扩展经 18766 发来的指令：PARA_SWITCH_OCR 会「彻底停止 A 点击并切到 OCR 接管」，PARA_TAPAT 插点后恢复 A，其余指令原样转发蓝牙
+    private static let loopbackCmdRegex: NSRegularExpression? = {
+        let pat = "^(STOP|PING|TAP|FASTAT \\d{1,5} \\d{1,5} \\d{1,5} \\d{1,5}|TAPAT \\d{1,5} \\d{1,5} \\d{1,5} \\d{1,5}|MOVEAT \\d{1,5} \\d{1,5}|MOVE -?\\d{1,4} -?\\d{1,4}|AUTOAT \\d{1,5} \\d{1,5} \\d{1,5} \\d{1,5})$"
+        return try? NSRegularExpression(pattern: pat)
+    }()
+
     private func handleIncomingLoopbackCommand(_ cmd: String) {
-        guard cmd.utf8.count <= 1024 else { return }
+        // 入口先拒绝任何换行/回车/控制字符与超长指令（同时覆盖 PARA_ 分支与普通转发分支）
+        guard cmd.utf8.count <= 1024, !LoopbackSecurity.containsControlChars(cmd) else { return }
         if cmd.hasPrefix("PARA_SWITCH_OCR ") {
             guard parallelSessionActive else { return }
             // 立即关闭并行 A 会话并取消任何待恢复任务，确保 A 永久停止
@@ -579,9 +586,13 @@ final class LiveOCRSyncHub: ObservableObject {
         }
 
         guard cmd.hasPrefix("PARA_TAPAT ") else {
-            // 安全白名单：回环通道只允许点击/移动/停止类指令，严禁通过网络下发 CLEARBONDS 清配对或其它危险指令
-            let allowed = (cmd == "STOP" || cmd == "PING" || cmd.hasPrefix("TAPAT ") || cmd.hasPrefix("FASTAT ") || cmd.hasPrefix("MOVEAT ") || cmd.hasPrefix("AUTOAT ") || cmd.hasPrefix("MOVE "))
-            if allowed { bleRef?.send(cmd) }
+            // 严格整串正则白名单：参数个数与字符类型完全固定，任何多余字符/换行/参数均拒绝
+            if let re = Self.loopbackCmdRegex {
+                let range = NSRange(cmd.startIndex..<cmd.endIndex, in: cmd)
+                if re.firstMatch(in: cmd, options: [], range: range) != nil {
+                    bleRef?.send(cmd)
+                }
+            }
             return
         }
         guard parallelSessionActive, config.autoClick else { return }

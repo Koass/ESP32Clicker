@@ -1,11 +1,19 @@
 import Foundation
 import Network
+import UIKit
+import CryptoKit
 
 // MARK: - 回环通道安全基元（强制 127.0.0.1 监听 + 来源校验 + 共享令牌鉴权）
 enum LoopbackSecurity {
-    static let token = "ESPC3_OCR_LB_9K4M7P2Q8X_SHARED"
+    // 派生令牌：HMAC-SHA256(盐, identifierForVendor)，同机主 App 与扩展相同；二进制中不含明文固定 token
+    static let token: String = {
+        let vendor = UIDevice.current.identifierForVendor?.uuidString ?? "00000000-0000-0000-0000-000000000000"
+        let key = SymmetricKey(data: Data("ESP32Clicker.Loopback.Integrity.Salt.v2".utf8))
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(vendor.utf8), using: key)
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }()
 
-    static func loopbackParams(tcpOptions: NWProtocolTCP.Options? = nil) -> NWParameters {
+    static func loopbackParams(port: UInt16, tcpOptions: NWProtocolTCP.Options? = nil) -> NWParameters {
         let p: NWParameters
         if let t = tcpOptions {
             p = NWParameters(tls: nil, tcp: t)
@@ -14,8 +22,8 @@ enum LoopbackSecurity {
         }
         p.allowLocalEndpointReuse = true
         p.acceptLocalOnly = true
-        // port 用 .any 让 Listener 指定端口，host 锁死 127.0.0.1（不监听 0.0.0.0 外部网卡）
-        p.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host("127.0.0.1"), port: NWEndpoint.Port.any)
+        // requiredLocalEndpoint 的端口与 NWListener(using:on:) 指定端口保持完全一致，绑定 127.0.0.1:固定端口
+        p.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host("127.0.0.1"), port: NWEndpoint.Port(rawValue: port)!)
         return p
     }
 
@@ -26,12 +34,20 @@ enum LoopbackSecurity {
             return v4.rawValue.first == UInt8(127)
         case .ipv6(let v6):
             let b = Array(v6.rawValue)
-            return b.count == 16 && b.dropLast().allSatisfy { $0 == 0 } && b.last == 1
-        case .name(let n, _):
-            return n == "localhost" || n == "::1" || n.hasPrefix("127.")
+            if b.count != 16 { return false }
+            // 原生 ::1 回环
+            if b.dropLast().allSatisfy({ $0 == 0 }) && b.last == 1 { return true }
+            // IPv4-mapped ::ffff:127.x.x.x
+            if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 255 && b[11] == 255 && b[12] == 127 { return true }
+            return false
         default:
+            // 不接受域名形式的 endpoint，杜绝 127.evil.com 之类主机名误判
             return false
         }
+    }
+
+    static func containsControlChars(_ text: String) -> Bool {
+        return text.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
     }
 
     static func hasValidTokenHeader(_ headerText: String) -> Bool {
@@ -249,7 +265,7 @@ final class LoopbackHTTPServer {
     func start() {
         stop()
         do {
-            let params = LoopbackSecurity.loopbackParams()
+            let params = LoopbackSecurity.loopbackParams(port: 18765)
             let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: 18765)!)
             l.newConnectionHandler = { [weak self] conn in
                 guard let self = self else { conn.cancel(); return }
@@ -271,6 +287,7 @@ final class LoopbackHTTPServer {
     func stop() {
         listener?.cancel()
         listener = nil
+        queue.async { [weak self] in self?.activeConns = 0 }
     }
 
     private func handleConnection(_ conn: NWConnection) {
@@ -456,7 +473,7 @@ final class LoopbackCommandServer {
     func start() {
         stop()
         do {
-            let params = LoopbackSecurity.loopbackParams()
+            let params = LoopbackSecurity.loopbackParams(port: 18766)
             let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: 18766)!)
             l.newConnectionHandler = { [weak self] conn in
                 guard let self = self else { conn.cancel(); return }
@@ -477,6 +494,7 @@ final class LoopbackCommandServer {
     func stop() {
         listener?.cancel()
         listener = nil
+        queue.async { [weak self] in self?.activeConns = 0 }
     }
 
     private func handle(_ conn: NWConnection, buffer: Data) {
@@ -521,6 +539,11 @@ final class LoopbackCommandServer {
                     let bodyData = clen > 0 ? buf.subdata(in: bodyStart..<(bodyStart + min(clen, avail))) : Data()
                     if first.hasPrefix("POST") {
                         let cmd = String(data: bodyData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        // 严格拒绝内嵌换行/回车/控制字符，杜绝 "TAPAT 1 1\nCLEARBONDS" 多行注入绕过白名单
+                        if LoopbackSecurity.containsControlChars(cmd) || cmd.utf8.count > 1024 {
+                            self.reply(conn, "Bad Command", statusCode: 403)
+                            return
+                        }
                         if !cmd.isEmpty { self.onCommand(cmd) }
                         self.reply(conn, "OK")
                     } else {
@@ -614,6 +637,7 @@ final class FastCommandTCPServer {
     private let queue = DispatchQueue(label: "app.fast.tcp.server.queue")
     private var listener: NWListener?
     private var activeConns = 0
+    private var activeCtxs: [ObjectIdentifier: ConnCtx] = [:]
 
     private final class ConnCtx {
         let conn: NWConnection
@@ -635,7 +659,7 @@ final class FastCommandTCPServer {
             tcp.keepaliveIdle = 5
             tcp.keepaliveInterval = 5
             tcp.noDelay = true
-            let params = LoopbackSecurity.loopbackParams(tcpOptions: tcp)
+            let params = LoopbackSecurity.loopbackParams(port: port, tcpOptions: tcp)
             let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
             listener = l
             l.newConnectionHandler = { [weak self] conn in
@@ -657,18 +681,27 @@ final class FastCommandTCPServer {
     func stop() {
         listener?.cancel()
         listener = nil
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            for ctx in self.activeCtxs.values { ctx.conn.cancel() }
+            self.activeCtxs.removeAll()
+            self.activeConns = 0
+        }
     }
 
     private func closeCtx(_ ctx: ConnCtx) {
         if !ctx.closed {
             ctx.closed = true
-            activeConns = max(0, activeConns - 1)
+            activeCtxs.removeValue(forKey: ObjectIdentifier(ctx.conn))
+            activeConns = activeCtxs.count
             ctx.conn.cancel()
         }
     }
 
     private func accept(_ conn: NWConnection) {
         let ctx = ConnCtx(conn: conn)
+        activeCtxs[ObjectIdentifier(conn)] = ctx
+        activeConns = activeCtxs.count
         conn.start(queue: queue)
         receiveLoop(ctx)
     }
@@ -694,6 +727,7 @@ final class FastCommandTCPServer {
                         continue
                     }
                     if !line.hasPrefix("__PING") {
+                        if LoopbackSecurity.containsControlChars(line) { self.closeCtx(ctx); return }
                         self.onLine(line)
                     }
                 }
@@ -713,16 +747,21 @@ final class FastCommandTCPClient {
     private var conn: NWConnection?
     private var ready = false
     private var pingTimer: DispatchSourceTimer?
+    private var stopped = false
 
     init(port: UInt16 = 18767) {
         self.port = port
     }
 
     func start() {
-        queue.async { [weak self] in self?.connectIfNeeded() }
+        queue.async { [weak self] in
+            self?.stopped = false
+            self?.connectIfNeeded()
+        }
     }
 
     private func connectIfNeeded() {
+        if stopped { return }
         if conn != nil { return }
         let tcp = NWProtocolTCP.Options()
         tcp.enableKeepalive = true
@@ -745,7 +784,8 @@ final class FastCommandTCPClient {
                 self.ready = false
                 self.conn = nil
                 self.queue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                    self?.connectIfNeeded()
+                    guard let self = self, !self.stopped else { return }
+                    self.connectIfNeeded()
                 }
             default:
                 break
@@ -767,6 +807,17 @@ final class FastCommandTCPClient {
         }
         t.resume()
         pingTimer = t
+    }
+
+    func stop() {
+        queue.sync {
+            stopped = true
+            pingTimer?.cancel()
+            pingTimer = nil
+            ready = false
+            conn?.cancel()
+            conn = nil
+        }
     }
 
     /// 若常驻连接已就绪则立即写入并返回 true；未就绪返回 false（由调用方走原 HTTP 兜底）并后台触发连接。

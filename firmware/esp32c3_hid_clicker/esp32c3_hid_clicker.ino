@@ -41,6 +41,7 @@
 #include <NimBLEHIDDevice.h>
 
 #define DEVICE_NAME   "ESP32-Mouse"
+#define NUS_PAIR_PIN 638492
 // 刷固件时由刷机脚本替换的固定长度随机名槽（10 个字符 + 结尾 NUL），不依赖 NVS，重启保持不变
 static char g_bakedBleName[12] = "Mouse-XHBU";
 #define BOOT_PIN      9
@@ -166,6 +167,11 @@ uint16_t g_absCurY      = 16384;
 
 // 串口 / NUS 行缓冲
 String   g_rxBuffer;
+// NUS 指令非阻塞队列：onWrite 只入队，实际 handleCommand 在 Arduino loop 中执行，绝不阻塞 NimBLE 主机任务
+static String g_cmdRing[16];
+static volatile uint8_t g_qW = 0, g_qR = 0;
+static portMUX_TYPE g_qMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool g_lineTooLongFlag = false;
 uint32_t g_lastRxByteMs = 0;
 String   g_serialLine;
 
@@ -284,7 +290,7 @@ void startJob(uint64_t delayUs, uint32_t intervalMs, int32_t times, bool useAbs,
 
 void startDualJob(uint64_t delayUs, uint32_t intervalMs, int32_t rounds, uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2) {
   // 双坐标交替：先钳制 rounds 并用 int64 计算 2*rounds，防 int32 溢出变负数导致无限连点
-  if (rounds < 0) rounds = 0;
+  if (rounds < 0) rounds = 1;
   if (rounds > 1000000) rounds = 1000000;
   int32_t totalTaps = (rounds == 0) ? 0 : (int32_t)((int64_t)rounds * 2LL);
   startJob(delayUs, intervalMs, totalTaps, true, x1, y1, false);
@@ -365,6 +371,7 @@ void handleCommand(String cmd) {
     // ABSEQ <x1> <y1> <x2> <y2> <intervalMs> <aOnlyCount> <abRounds>
     long ax1=0, ay1=0, ax2=0, ay2=0, intervalMs=200, aOnlyCount=3, abRounds=0;
     if (sscanf(cmd.c_str(), "ABSEQ %ld %ld %ld %ld %ld %ld %ld", &ax1, &ay1, &ax2, &ay2, &intervalMs, &aOnlyCount, &abRounds) == 7) {
+      if (abRounds < 0 || aOnlyCount < 0) { notifyText("ERR negative rounds"); return; }
       if (intervalMs < 80) intervalMs = 80;
       uint16_t x1 = (uint16_t)constrain(ax1, 0L, (long)ABS_MAX);
       uint16_t y1 = (uint16_t)constrain(ay1, 0L, (long)ABS_MAX);
@@ -377,21 +384,19 @@ void handleCommand(String cmd) {
       notifyText("ERR usage: ABSEQ x1 y1 x2 y2 intervalMs aOnlyCount abRounds");
     }
   } else if (cmd.startsWith("ATABSEQ ")) {
-    // ATABSEQ <targetEpochMs> <intervalMs> <aOnlyCount> <abRounds> <x1> <y1> <x2> <y2>
     if (n >= 9) {
       int64_t targetMs = (int64_t)strtoll(tk[1].c_str(), nullptr, 10);
       long intervalMs = atol(tk[2].c_str());
       long aOnlyCount = atol(tk[3].c_str());
       long abRounds = atol(tk[4].c_str());
       if (!g_clockSynced) { notifyText("ERR clock not synced (send TIME first)"); return; }
+      if (abRounds < 0 || aOnlyCount < 0) { notifyText("ERR negative rounds"); return; }
       int64_t nowMs = (int64_t)(epochNowUs() / 1000LL);
-      if (targetMs < 1600000000000LL || targetMs > 4102444800000LL) { notifyText("ERR invalid targetMs"); return; }
-      if (targetMs < 1600000000000LL || targetMs > 4102444800000LL) { notifyText("ERR invalid targetMs"); return; }
-      int64_t diffMs = targetMs - nowMs;
-      if (diffMs < -2000) { notifyText("ERR target time already passed"); return; }
-      if (diffMs < 0) diffMs = 0;
-      if (diffMs > 604800000LL) { notifyText("ERR target too far (max 7d)"); return; }
-      if (diffMs > 604800000LL) { notifyText("ERR target too far (max 7d)"); return; }
+      int64_t diffMs = 0;
+      int tRc = checkTargetMs(targetMs, nowMs, &diffMs);
+      if (tRc == 1) { notifyText("ERR invalid targetMs"); return; }
+      if (tRc == 2) { notifyText("ERR target time already passed"); return; }
+      if (tRc == 3) { notifyText("ERR target too far (max 7d)"); return; }
       if (intervalMs < 80) intervalMs = 80;
       uint16_t x1 = (uint16_t)constrain(atol(tk[5].c_str()), 0L, (long)ABS_MAX);
       uint16_t y1 = (uint16_t)constrain(atol(tk[6].c_str()), 0L, (long)ABS_MAX);
@@ -409,6 +414,7 @@ void handleCommand(String cmd) {
     // DUAL <x1> <y1> <x2> <y2> <intervalMs> <rounds>  (rounds=1 即顺序点 A 再点 B 一次；rounds=0 无限)
     long ax1=0, ay1=0, ax2=0, ay2=0, intervalMs=200, rounds=1;
     if (n >= 7 && sscanf(cmd.c_str(), "DUAL %ld %ld %ld %ld %ld %ld", &ax1, &ay1, &ax2, &ay2, &intervalMs, &rounds) == 6) {
+      if (rounds < 0) { notifyText("ERR negative rounds"); return; }
       if (intervalMs < 80) intervalMs = 80; // 光标跨坐标跳跃至少需要一定就位时间
       uint16_t x1 = (uint16_t)constrain(ax1, 0L, (long)ABS_MAX);
       uint16_t y1 = (uint16_t)constrain(ay1, 0L, (long)ABS_MAX);
@@ -420,16 +426,18 @@ void handleCommand(String cmd) {
       notifyText("ERR usage: DUAL x1 y1 x2 y2 intervalMs rounds");
     }
   } else if (cmd.startsWith("ATDUAL ")) {
-    // ATDUAL <targetEpochMs> <intervalMs> <rounds> <x1> <y1> <x2> <y2>
     if (n >= 8) {
       int64_t targetMs = (int64_t)strtoll(tk[1].c_str(), nullptr, 10);
       long intervalMs = atol(tk[2].c_str());
       long rounds = atol(tk[3].c_str());
       if (!g_clockSynced) { notifyText("ERR clock not synced (send TIME first)"); return; }
+      if (rounds < 0) { notifyText("ERR negative rounds"); return; }
       int64_t nowMs = (int64_t)(epochNowUs() / 1000LL);
-      int64_t diffMs = targetMs - nowMs;
-      if (diffMs < -2000) { notifyText("ERR target time already passed"); return; }
-      if (diffMs < 0) diffMs = 0;
+      int64_t diffMs = 0;
+      int tRc = checkTargetMs(targetMs, nowMs, &diffMs);
+      if (tRc == 1) { notifyText("ERR invalid targetMs"); return; }
+      if (tRc == 2) { notifyText("ERR target time already passed"); return; }
+      if (tRc == 3) { notifyText("ERR target too far (max 7d)"); return; }
       if (intervalMs < 80) intervalMs = 80;
       uint16_t x1 = (uint16_t)constrain(atol(tk[4].c_str()), 0L, (long)ABS_MAX);
       uint16_t y1 = (uint16_t)constrain(atol(tk[5].c_str()), 0L, (long)ABS_MAX);
@@ -487,9 +495,9 @@ void handleCommand(String cmd) {
     if (n >= 3 && sscanf(cmd.c_str(), "FASTAT %ld %ld", &ax, &ay) == 2) {
       if (n >= 4) times = atol(tk[3].c_str());
       if (n >= 5) intervalMs = atol(tk[4].c_str());
+      times = constrain(times, 1L, 100000L); // 下限 1：0 或负数不会变无限连点
       ax = constrain(ax, 0L, (long)ABS_MAX);
       ay = constrain(ay, 0L, (long)ABS_MAX);
-      // 极速首按：startJob 已立即移动光标并进入 PH_WAIT_START，这里把首按时刻改为 10ms 后（原 55ms）
       startJob(0, (uint32_t)intervalMs, (int32_t)times, true, (uint16_t)ax, (uint16_t)ay, (times > 1));
       uint64_t tNow = localNowUs();
       g_job.nextPressUs = tNow + 10000ULL;
@@ -497,14 +505,15 @@ void handleCommand(String cmd) {
       notifyText("OK FASTAT");
     } else {
       notifyText("ERR usage: FASTAT x y [times] [intervalMs]");
-    }  } else if (cmd.startsWith("TAPAT")) {
+    }
+  } else if (cmd.startsWith("TAPAT")) {
     long ax = 0, ay = 0, times = 1, intervalMs = 120;
     if (n >= 3 && sscanf(cmd.c_str(), "TAPAT %ld %ld", &ax, &ay) == 2) {
       if (n >= 4) times = atol(tk[3].c_str());
       if (n >= 5) intervalMs = atol(tk[4].c_str());
+      times = constrain(times, 1L, 100000L); // 下限 1：防 times=0/负数无限点击
       ax = constrain(ax, 0L, (long)ABS_MAX);
       ay = constrain(ay, 0L, (long)ABS_MAX);
-      // 1 次或多次点击都交给非阻塞状态机：先预定位 -> 稳定 55ms -> 按下 -> 松开
       startJob(0, (uint32_t)intervalMs, (int32_t)times, true, (uint16_t)ax, (uint16_t)ay, (times > 1));
       notifyText("OK TAPAT");
     } else {
@@ -513,6 +522,8 @@ void handleCommand(String cmd) {
   } else if (cmd.startsWith("AUTOAT")) {
     long ax = 0, ay = 0, intervalMs = 100, times = 0;
     if (n >= 5 && sscanf(cmd.c_str(), "AUTOAT %ld %ld %ld %ld", &ax, &ay, &intervalMs, &times) == 4) {
+      if (times < 0) { notifyText("ERR negative times"); return; }
+      times = constrain(times, 0L, 100000L); // AUTOAT 明确支持 0=无限，但拒绝负数静默变无限
       ax = constrain(ax, 0L, (long)ABS_MAX);
       ay = constrain(ay, 0L, (long)ABS_MAX);
       startJob(0, (uint32_t)intervalMs, (int32_t)times, true, (uint16_t)ax, (uint16_t)ay, true);
@@ -543,6 +554,7 @@ void handleCommand(String cmd) {
   } else if (cmd.startsWith("AUTO ")) {
     long interval = 100, times = 0;
     if (sscanf(cmd.c_str(), "AUTO %ld %ld", &interval, &times) >= 1) {
+      if (times < 0) { notifyText("ERR negative times"); return; }
       startJob(0, (uint32_t)interval, (int32_t)times, false, 0, 0, false);
       notifyText("OK AUTO started");
     } else {
@@ -551,6 +563,8 @@ void handleCommand(String cmd) {
   } else if (cmd.startsWith("DELAY ")) {
     long delayMs = 0, interval = 100, times = 0;
     if (sscanf(cmd.c_str(), "DELAY %ld %ld %ld", &delayMs, &interval, &times) == 3) {
+      times = constrain(times, 1L, 100000L); // DELAY 下限 1，不做无限连点
+      if (delayMs > 600000) delayMs = 600000;
       uint64_t dUs = (delayMs > 0) ? ((uint64_t)delayMs * 1000ULL) : 0ULL;
       startJob(dUs, (uint32_t)interval, (int32_t)times, false, 0, 0, false);
       String ack = "OK DELAY ";
@@ -585,7 +599,6 @@ void handleCommand(String cmd) {
     s += (g_clockSynced ? "1" : "0");
     notifyText(s);
   } else if (cmd.startsWith("AT ")) {
-    // AT <targetEpochMs> <intervalMs> <times> [absX absY]
     if (n >= 4) {
       int64_t targetMs = (int64_t)strtoll(tk[1].c_str(), nullptr, 10);
       long intervalMs = atol(tk[2].c_str());
@@ -594,21 +607,13 @@ void handleCommand(String cmd) {
         notifyText("ERR clock not synced (send TIME first)");
         return;
       }
+      if (times < 0) { notifyText("ERR negative times"); return; }
       int64_t nowMs = (int64_t)(epochNowUs() / 1000LL);
-      if (targetMs < 1600000000000LL || targetMs > 4102444800000LL) {
-        notifyText("ERR invalid targetMs");
-        return;
-      }
-      int64_t diffMs = targetMs - nowMs;
-      if (diffMs < -2000) {
-        notifyText("ERR target time already passed");
-        return;
-      }
-      if (diffMs < 0) diffMs = 0;
-      if (diffMs > 604800000LL) {
-        notifyText("ERR target too far (max 7d)");
-        return;
-      }
+      int64_t diffMs = 0;
+      int tRc = checkTargetMs(targetMs, nowMs, &diffMs);
+      if (tRc == 1) { notifyText("ERR invalid targetMs"); return; }
+      if (tRc == 2) { notifyText("ERR target time already passed"); return; }
+      if (tRc == 3) { notifyText("ERR target too far (max 7d)"); return; }
       if (intervalMs < 30) intervalMs = 30;
       bool hasPos = false;
       uint16_t ax = 0, ay = 0;
@@ -619,7 +624,6 @@ void handleCommand(String cmd) {
         ay = (uint16_t)constrain(ty, 0L, (long)ABS_MAX);
         hasPos = true;
       }
-      // AT 连点开启后每次循环锁定绝对坐标（moveBeforeEach = true），短间隔下由首次提前就位保证首轮精度
       startJob((uint64_t)diffMs * 1000ULL, (uint32_t)intervalMs, (int32_t)times, hasPos, ax, ay, false);
       String ack = "OK AT in ";
       char diffBuf[24]; snprintf(diffBuf, sizeof(diffBuf), "%lld", (long long)diffMs); ack += diffBuf;
@@ -781,18 +785,35 @@ void handleBootButton() {
 
 class ServerCallbacks : public NimBLEServerCallbacks {
   void onAuthenticationComplete(NimBLEConnInfo& connInfo) override {
-    // 若配对/链路加密认证后仍未加密成功，说明双方密钥记录不一致：清掉这个设备的残留密钥，下次重连走干净配对
     if (!connInfo.isEncrypted()) {
-      Serial.println("[BT] 认证未完成加密，自动清理该设备的残留配对记录");
+      Serial.println("[BT] 认证未完成加密，清理该设备残留配对记录");
       NimBLEDevice::deleteBond(connInfo.getAddress());
-    } else {
-      Serial.println("[BT] 配对/加密认证成功");
+      return;
     }
+    // 限制 bond 表最多 4 台且绝不删当前连接设备，防陌生人占满配对表挤掉手机
+    int nb = NimBLEDevice::getNumBonds();
+    if (nb > 4) {
+      NimBLEAddress curId = connInfo.getIdAddress();
+      NimBLEAddress curAddr = connInfo.getAddress();
+      for (int i = nb - 1; i >= 0 && NimBLEDevice::getNumBonds() > 4; i--) {
+        NimBLEAddress a = NimBLEDevice::getBondedAddress(i);
+        if (a != curId && a != curAddr) {
+          NimBLEDevice::deleteBond(a);
+        }
+      }
+    }
+    Serial.println("[BT] 加密配对认证成功（已限制配对表容量）");
   }
 
   void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
+    // 最多允许 2 条连接（手机 HID+NUS 共用 1 条 + 1 条重连余量），多余连接立即拒绝防 DoS 占位
+    if (pServer->getConnectedCount() > 2) {
+      Serial.println("[BLE] 连接数超限，主动断开多余连接");
+      pServer->disconnect(connInfo);
+      return;
+    }
     Serial.println("[BLE] 有设备连接");
-    if (pServer->getConnectedCount() < 3) {
+    if (pServer->getConnectedCount() < 2) {
       NimBLEDevice::startAdvertising();
     }
   }
@@ -801,7 +822,12 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     Serial.printf("[BLE] 断开连接，剩余连接数: %d\n", pServer->getConnectedCount());
     if (pServer->getConnectedCount() == 0) {
       stopJob(false);
+      taskENTER_CRITICAL(&g_qMux);
       g_rxBuffer = "";
+      g_qW = 0; g_qR = 0;
+      taskEXIT_CRITICAL(&g_qMux);
+    }
+    if (pServer->getConnectedCount() < 2) {
       NimBLEDevice::startAdvertising();
     }
   }
@@ -809,9 +835,16 @@ class ServerCallbacks : public NimBLEServerCallbacks {
 
 class RxCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* pCharacteristic, NimBLEConnInfo& connInfo) override {
+    // 栈已强制 WRITE_ENC|WRITE_AUTHEN，这里再兜底：未加密/未绑定/未认证一律丢弃
+    if (!connInfo.isEncrypted() || !connInfo.isBonded() || !connInfo.isAuthenticated()) {
+      return;
+    }
     NimBLEAttValue val = pCharacteristic->getValue();
-    if (val.length() == 0) return;
+    if (val.length() == 0 || val.length() > 512) return;
     String text((const char*)val.data(), (unsigned int)val.length());
+
+    // 只拆行入队，绝不在 NimBLE 回调里执行 handleCommand（CLEARBONDS/MOVE 不再卡死蓝牙任务）
+    taskENTER_CRITICAL(&g_qMux);
     g_rxBuffer += text;
     g_lastRxByteMs = millis();
 
@@ -820,20 +853,52 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
       String line = g_rxBuffer.substring(0, idx);
       g_rxBuffer = g_rxBuffer.substring(idx + 1);
       line.trim();
-      if (line.length() > 0) handleCommand(line);
+      if (line.length() > 0) {
+        uint8_t nw = (uint8_t)((g_qW + 1) % 16);
+        if (nw != g_qR) {
+          g_cmdRing[g_qW] = line;
+          g_qW = nw;
+        }
+      }
     }
     if (g_rxBuffer.length() > 200) {
       g_rxBuffer = "";
+      g_lineTooLongFlag = true;
     }
+    taskEXIT_CRITICAL(&g_qMux);
   }
 };
+
+// 从队列取一条指令（在 loop 中调用）
+bool popNusCommand(String& outLine) {
+  bool got = false;
+  taskENTER_CRITICAL(&g_qMux);
+  if (g_qR != g_qW) {
+    outLine = g_cmdRing[g_qR];
+    g_qR = (uint8_t)((g_qR + 1) % 16);
+    got = true;
+  }
+  taskEXIT_CRITICAL(&g_qMux);
+  return got;
+}
+
+// 公共目标时间校验：返回 0 成功，1 非法时间戳，2 已过期，3 超过最大 7 天（防 uint64 溢出）
+int checkTargetMs(int64_t targetMs, int64_t nowMs, int64_t* outDiff) {
+  if (targetMs < 1600000000000LL || targetMs > 4102444800000LL) return 1;
+  int64_t d = targetMs - nowMs;
+  if (d < -2000) return 2;
+  if (d < 0) d = 0;
+  if (d > 604800000LL) return 3;
+  *outDiff = d;
+  return 0;
+}
 
 void setup() {
   Serial.begin(115200);
   delay(200);
   pinMode(BOOT_PIN, INPUT_PULLUP);
 
-  Serial.println("=== ESP32-C3 HID Clicker v2.6.2 启动（安全加固版，固定蓝牙名不变） ===");
+  Serial.println("=== ESP32-C3 HID Clicker v2.6.3 启动（PIN认证配对+非阻塞队列安全版） ===");
 
   // 若镜像已被刷机脚本写入随机名则用随机名，否则回退默认名
   String baked = String(g_bakedBleName);
@@ -842,7 +907,10 @@ void setup() {
   } else {
     NimBLEDevice::init(DEVICE_NAME);
   }
-  NimBLEDevice::setSecurityAuth(true, false, true);
+  // 安全加固：启用 PIN 输入的 MITM 认证配对（LE Secure Connections），拒绝 Just Works 静默配对
+  NimBLEDevice::setSecurityAuth(true, true, true);
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
+  NimBLEDevice::setSecurityPasskey(NUS_PAIR_PIN);
 
   NimBLEServer* pServer = NimBLEDevice::createServer();
   pServer->setCallbacks(new ServerCallbacks(), true);
@@ -857,16 +925,17 @@ void setup() {
   g_inputAbsMouse = hid->getInputReport(2); // 绝对鼠标：5 字节负载
 
   NimBLEService* nusService = pServer->createService(NUS_SERVICE_UUID);
-  // 安全加固：NUS 写特征要求链路已加密（需配对密钥），未配对陌生设备无法直接下发 AUTOAT/CLEARBONDS
+  // NUS RX：必须加密 + MITM 认证（配对 PIN）才能写入；TX：加密链路上才允许订阅/读取回执
   NimBLECharacteristic* nusRx = nusService->createCharacteristic(
-      NUS_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC);
+      NUS_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN);
   nusRx->setCallbacks(new RxCallbacks());
-  g_nusTx = nusService->createCharacteristic(NUS_TX_UUID, NIMBLE_PROPERTY::NOTIFY);
+  g_nusTx = nusService->createCharacteristic(NUS_TX_UUID, NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ_ENC);
 
   pServer->start();
 
   auto pAdv = NimBLEDevice::getAdvertising();
   pAdv->addServiceUUID(hid->getHidService()->getUUID());
+  pAdv->addServiceUUID(nusService->getUUID());
   pAdv->setAppearance(HID_MOUSE);
   pAdv->setName(g_bakedBleName);
   pAdv->start();
@@ -880,13 +949,25 @@ void loop() {
   updateClickJob();
   handleBootButton();
 
-  // 兼容不带换行符的外部调试工具（如 nRF Connect）：字节停止到达 150ms 后把残余缓冲作为一条指令处理
-  if (g_rxBuffer.length() > 0 && (millis() - g_lastRxByteMs > 150)) {
-    String line = g_rxBuffer;
-    g_rxBuffer = "";
-    line.trim();
-    if (line.length() > 0) handleCommand(line);
+  // 非阻塞消费 NUS 队列：每次循环最多执行 1 条指令，保证定时点击状态机高频运行
+  String nusCmd = "";
+  if (popNusCommand(nusCmd)) {
+    handleCommand(nusCmd);
   }
+
+  // 处理无换行符外部工具残余缓冲（加锁保护）
+  String timeoutLine = "";
+  bool lineTooLong = false;
+  taskENTER_CRITICAL(&g_qMux);
+  if (g_lineTooLongFlag) { g_lineTooLongFlag = false; lineTooLong = true; }
+  if (g_rxBuffer.length() > 0 && (millis() - g_lastRxByteMs > 150)) {
+    timeoutLine = g_rxBuffer;
+    g_rxBuffer = "";
+    timeoutLine.trim();
+  }
+  taskEXIT_CRITICAL(&g_qMux);
+  if (lineTooLong) notifyText("ERR line too long");
+  if (timeoutLine.length() > 0) handleCommand(timeoutLine);
 
   while (Serial.available()) {
     char c = (char)Serial.read();
@@ -901,5 +982,5 @@ void loop() {
     }
   }
 
-  delay(1); // 1ms 轮询粒度，配合 64 位微秒时间戳保证准点触发误差在毫秒级内
+  delay(1);
 }

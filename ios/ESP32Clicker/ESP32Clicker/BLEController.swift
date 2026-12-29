@@ -41,6 +41,10 @@ final class BLEController: NSObject, ObservableObject {
     @Published var discoveredDevices: [DiscoveredDevice] = []
     @Published var logs: [LogItem] = []
 
+    private var connectWatchdog: DispatchWorkItem?
+    private var isProbingChannel = false
+    private var sessionFailedPeripherals = Set<UUID>()
+
     private func isMouseCandidateName(_ name: String) -> Bool {
         return name == Self.targetDeviceName || name.hasPrefix("Mouse-") || name.hasPrefix("ESP32")
     }
@@ -90,7 +94,7 @@ final class BLEController: NSObject, ObservableObject {
 
     // MARK: - 扫描与连接
 
-    func startScanning() {
+    func startScanning(resetFailedSet: Bool = true) {
         guard centralManager.state == .poweredOn else {
             appendLog("蓝牙尚未就绪（状态：\(centralManager.state.rawValue)）")
             return
@@ -98,20 +102,25 @@ final class BLEController: NSObject, ObservableObject {
         manualDisconnect = false
         pairingErrorHint = false
         discoveredDevices.removeAll()
+        if resetFailedSet { sessionFailedPeripherals.removeAll() }
+
+        // 已经有正在验证/就绪的连接则不重复发起
+        if isChannelReady { return }
 
         let alreadyConnected = centralManager.retrieveConnectedPeripherals(withServices: [hidServiceUUID])
-        for p in alreadyConnected where isMouseCandidateName(p.name ?? "") {
+        for p in alreadyConnected where isMouseCandidateName(p.name ?? "") && !sessionFailedPeripherals.contains(p.identifier) {
             appendLog("发现系统已连接的鼠标设备：\(p.name ?? "")，自动接入控制通道")
-            connect(to: p)
+            beginConnect(to: p, fromAutoScan: true)
             return
         }
 
         if let str = UserDefaults.standard.string(forKey: savedPeripheralKey),
-           let uuid = UUID(uuidString: str) {
+           let uuid = UUID(uuidString: str),
+           !sessionFailedPeripherals.contains(uuid) {
             let known = centralManager.retrievePeripherals(withIdentifiers: [uuid])
             if let first = known.first {
-                appendLog("自动回连上次已连接设备...")
-                connect(to: first)
+                appendLog("自动回连上次已验证设备...")
+                beginConnect(to: first, fromAutoScan: true)
                 return
             }
         }
@@ -137,15 +146,60 @@ final class BLEController: NSObject, ObservableObject {
     }
 
     func connect(to peripheral: CBPeripheral) {
+        sessionFailedPeripherals.remove(peripheral.identifier)
+        beginConnect(to: peripheral, fromAutoScan: false)
+    }
+
+    private func beginConnect(to peripheral: CBPeripheral, fromAutoScan: Bool) {
+        if fromAutoScan && sessionFailedPeripherals.contains(peripheral.identifier) { return }
+        if centralManager.state != .poweredOn { return }
+        connectWatchdog?.cancel()
         stopScan()
         manualDisconnect = false
+        isProbingChannel = true
         autoReconnectPeripheral = peripheral
         statusText = "正在连接 \(peripheral.name ?? "设备")..."
         appendLog("连接设备：\(peripheral.name ?? "未知")")
         centralManager.connect(peripheral, options: nil)
+
+        // 25 秒连接/验证看门狗：给足 PIN 输入时间，超时未就绪 NUS 通道则清理并继续找真鼠标（防假设备 DoS 卡死）
+        let wd = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.isChannelReady else { return }
+            self.appendLog("连接后 25s 未建立 NUS 控制通道（可能非本固件设备或需 PIN 配对），清理并重新搜索")
+            let targetOpt = self.connectedPeripheral ?? self.autoReconnectPeripheral
+            if let target = targetOpt {
+                self.sessionFailedPeripherals.insert(target.identifier)
+                self.centralManager.cancelPeripheralConnection(target)
+            }
+            self.clearPeripheralState()
+            if !self.manualDisconnect {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                    guard let self = self, !self.isChannelReady, !self.manualDisconnect else { return }
+                    self.startScanning(resetFailedSet: false)
+                }
+            }
+        }
+        connectWatchdog = wd
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25.0, execute: wd)
+    }
+
+    // 候选设备服务/特征发现失败：清理残留 connectedPeripheral 并恢复自动搜索真设备
+    private func failProbingCandidate(_ peripheral: CBPeripheral, reason: String) {
+        appendLog("候选设备验证失败（\(reason)），已释放并恢复搜索真鼠标")
+        sessionFailedPeripherals.insert(peripheral.identifier)
+        centralManager.cancelPeripheralConnection(peripheral)
+        clearPeripheralState()
+        if !manualDisconnect {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self = self, !self.isChannelReady, !self.manualDisconnect else { return }
+                self.startScanning(resetFailedSet: false)
+            }
+        }
     }
 
     func disconnect() {
+        connectWatchdog?.cancel()
+        isProbingChannel = false
         manualDisconnect = true
         autoReconnectPeripheral = nil
         isAutoClicking = false
@@ -165,7 +219,15 @@ final class BLEController: NSObject, ObservableObject {
     // MARK: - 指令发送
 
     func send(_ command: String) {
-        pendingCommands.append(command)
+        // 统一拦截任何换行/回车/制表/控制字符，杜绝多行命令注入（TAPAT...\nCLEARBONDS）
+        let clean = command.trimmingCharacters(in: .whitespaces)
+        guard !clean.isEmpty else { return }
+        let hasControl = clean.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
+        if hasControl {
+            appendLog("已拦截含换行/控制字符的非法指令，拒绝发送")
+            return
+        }
+        pendingCommands.append(clean)
         if pendingCommands.count > 500 {
             pendingCommands.removeFirst(pendingCommands.count - 500)
         }
@@ -469,6 +531,9 @@ final class BLEController: NSObject, ObservableObject {
     }
 
     private func clearPeripheralState() {
+        connectWatchdog?.cancel()
+        connectWatchdog = nil
+        isProbingChannel = false
         connectedPeripheral = nil
         rxCharacteristic = nil
         txCharacteristic = nil
@@ -529,8 +594,11 @@ extension BLEController: CBCentralManagerDelegate {
         let hasHID = serviceUUIDs.contains(hidServiceUUID)
         guard isMouseName || hasHID else { return }
 
+        // 自动连接目标要求：鼠标类名字 AND 广播确实包含 HID(1812) 或 NUS 服务 UUID（拒绝纯改名伪造的无服务设备）
+        let hasNUSAdv = serviceUUIDs.contains(nusServiceUUID)
+        let isAutoTarget = isMouseName && (hasHID || hasNUSAdv)
         let item = DiscoveredDevice(id: peripheral.identifier, peripheral: peripheral,
-                                    name: name, rssi: RSSI.intValue, isTargetName: isMouseName)
+                                    name: name, rssi: RSSI.intValue, isTargetName: isAutoTarget)
         if let idx = discoveredDevices.firstIndex(where: { $0.id == peripheral.identifier }) {
             discoveredDevices[idx] = item
         } else {
@@ -541,10 +609,10 @@ extension BLEController: CBCentralManagerDelegate {
             return lhs.rssi > rhs.rssi
         }
 
-        // 自动连接信号最好的鼠标候选设备
-        if isMouseName && connectedPeripheral == nil && !manualDisconnect {
-            if let best = discoveredDevices.filter({ $0.isTargetName }).max(by: { $0.rssi < $1.rssi }) {
-                connect(to: best.peripheral)
+        // 自动连接信号最好且广播含 HID/NUS 服务的鼠标候选（排除已验证失败的伪冒设备）
+        if isAutoTarget && connectedPeripheral == nil && !isProbingChannel && !manualDisconnect && !sessionFailedPeripherals.contains(peripheral.identifier) {
+            if let best = discoveredDevices.filter({ $0.isTargetName && !sessionFailedPeripherals.contains($0.id) }).max(by: { $0.rssi < $1.rssi }) {
+                beginConnect(to: best.peripheral, fromAutoScan: true)
             }
         }
     }
@@ -552,21 +620,29 @@ extension BLEController: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         connectedPeripheral = peripheral
         peripheral.delegate = self
-        UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: savedPeripheralKey)
-        statusText = "已连接，正在初始化控制通道..."
+        // 注意：此处不保存 savedPeripheralKey！等收到真实固件 PONG 回执验证后再保存 UUID
+        statusText = "已连接，正在初始化控制通道（如需配对请输入 PIN）..."
         appendLog("BLE 链路已连接，发现 NUS 串口服务...")
         peripheral.discoverServices([nusServiceUUID])
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        let wasProbing = isProbingChannel
         clearPeripheralState()
         let desc = error?.localizedDescription ?? "未知错误"
         statusText = "连接失败：\(desc)"
         appendLog("连接失败：\(desc)")
-        if desc.lowercased().contains("pairing") || desc.contains("配对") {
+        if desc.lowercased().contains("pairing") || desc.contains("配对") || desc.contains("authentication") {
             pairingErrorHint = true
-            // 配对信息不一致时，放弃本机保存的旧 UUID 自动回连，改用重新扫描配对
             UserDefaults.standard.removeObject(forKey: savedPeripheralKey)
+            statusText = "需安全配对：系统蓝牙忽略旧设备后重连，或配对弹窗输入 PIN 638492"
+        }
+        if wasProbing && !manualDisconnect {
+            sessionFailedPeripherals.insert(peripheral.identifier)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let self = self, !self.isChannelReady, !self.manualDisconnect else { return }
+                self.startScanning(resetFailedSet: false)
+            }
         }
     }
 
@@ -576,13 +652,23 @@ extension BLEController: CBCentralManagerDelegate {
             pairingErrorHint = true
             UserDefaults.standard.removeObject(forKey: savedPeripheralKey)
         }
+        let wasProbing = isProbingChannel
         clearPeripheralState()
         isScanning = false
 
         if !manualDisconnect {
-            statusText = "连接断开，正在自动重连..."
-            central.connect(peripheral, options: nil)
-            autoReconnectPeripheral = peripheral
+            if wasProbing {
+                // 还没通过 NUS 验证就掉线：不盲目回连该 UUID，重新扫描防止假设备循环断连拖死
+                sessionFailedPeripherals.insert(peripheral.identifier)
+                statusText = "设备未完成控制通道验证，继续搜索鼠标..."
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    guard let self = self, !self.isChannelReady, !self.manualDisconnect else { return }
+                    self.startScanning(resetFailedSet: false)
+                }
+            } else {
+                statusText = "连接断开，正在自动重连..."
+                beginConnect(to: peripheral, fromAutoScan: false)
+            }
         } else {
             statusText = "已断开连接"
         }
@@ -594,22 +680,20 @@ extension BLEController: CBCentralManagerDelegate {
 extension BLEController: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         if let error = error {
-            statusText = "服务发现失败：\(error.localizedDescription)"
-            appendLog("服务发现失败：\(error.localizedDescription)")
+            failProbingCandidate(peripheral, reason: "服务发现失败 \(error.localizedDescription)")
             return
         }
         guard let services = peripheral.services else { return }
         if let nus = services.first(where: { $0.uuid == nusServiceUUID }) {
             peripheral.discoverCharacteristics([rxCharUUID, txCharUUID], for: nus)
         } else {
-            statusText = "未找到控制服务：请确认 ESP32 烧录了配套固件"
-            appendLog("外设服务列表中没有 NUS 服务（\(services.map { $0.uuid.uuidString }.joined(separator: ", "))）")
+            failProbingCandidate(peripheral, reason: "无 NUS 服务，非本固件控制口")
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         if let error = error {
-            appendLog("特征发现失败：\(error.localizedDescription)")
+            failProbingCandidate(peripheral, reason: "特征发现失败 \(error.localizedDescription)")
             return
         }
         guard let chars = service.characteristics else { return }
@@ -633,8 +717,7 @@ extension BLEController: CBPeripheralDelegate {
             // 连接就绪后自动对时一次，确保定时点击随时可用
             syncClockWithDevice()
         } else {
-            statusText = "串口特征不完整，请检查固件"
-            appendLog("特征列表不完整，RX/TX 未全部找到")
+            failProbingCandidate(peripheral, reason: "NUS RX/TX 特征不完整")
         }
     }
 
@@ -654,6 +737,10 @@ extension BLEController: CBPeripheralDelegate {
             if clean.isEmpty { continue }
             lastReply = clean
             appendLog("← \(clean)")
+            if clean.hasPrefix("PONG") {
+                // 收到真实固件回执：标记通道已验证并保存设备 UUID 供下次自动回连
+                UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: savedPeripheralKey)
+            }
 
             if clean.hasPrefix("ERR") && lastSentCommand.hasPrefix("FASTAT ") {
                 let rest = String(lastSentCommand.dropFirst("FASTAT ".count))

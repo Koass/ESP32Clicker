@@ -1,39 +1,32 @@
 name: Build Production Bootloader 4MB
 'on':
   workflow_dispatch: {}
+permissions:
+  contents: read
 jobs:
   build-bl:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     container:
-      image: espressif/idf:v5.3.2
+      image: espressif/idf@sha256:5b8f58d9d9caa45b689a31a0b6a0cc53b84594e0ba5fdd8d28eeef7d6123242a
       options: --user root
     steps:
     - name: Build clean 4MB bootloader
       shell: bash
-      run: 'set -e
-
+      run: |
+        set -e
         export IDF_PATH=/opt/esp/idf
-
         source /opt/esp/idf/export.sh
-
         mkdir -p blproj/main
-
         printf "%s\n" "cmake_minimum_required(VERSION 3.16)" "include(\$ENV{IDF_PATH}/tools/cmake/project.cmake)" "project(blproj)" > blproj/CMakeLists.txt
-
         printf "%s\n" "idf_component_register()" > blproj/main/CMakeLists.txt
-
         cd blproj
-
-        printf "%s\n" "CONFIG_IDF_TARGET=\"esp32c3\"" "CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y" "CONFIG_ESPTOOLPY_FLASHSIZE=\"4MB\"" "CONFIG_ESPTOOLPY_FLASHMODE_DIO=y" "CONFIG_ESPTOOLPY_FLASHMODE=\"dio\"" "CONFIG_ESPTOOLPY_FLASHFREQ_80M=y" "CONFIG_ESPTOOLPY_FLASHFREQ=\"80m\"" "CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y" "CONFIG_BOOTLOADER_LOG_LEVEL=2" > sdkconfig.defaults
-
+        printf "%s\n" 'CONFIG_IDF_TARGET="esp32c3"' 'CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y' 'CONFIG_ESPTOOLPY_FLASHSIZE="4MB"' 'CONFIG_ESPTOOLPY_FLASHMODE_DIO=y' 'CONFIG_ESPTOOLPY_FLASHMODE="dio"' 'CONFIG_ESPTOOLPY_FLASHFREQ_80M=y' 'CONFIG_ESPTOOLPY_FLASHFREQ="80m"' 'CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y' 'CONFIG_BOOTLOADER_LOG_LEVEL=2' > sdkconfig.defaults
         idf.py set-target esp32c3
-
         idf.py bootloader
-
-        cp build/bootloader/bootloader.bin ../bootloader_4mb_clean.bin'
+        cp build/bootloader/bootloader.bin ../bootloader_4mb_clean.bin
     - name: Upload clean bootloader
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
         name: bootloader-4mb-clean
         path: bootloader_4mb_clean.bin

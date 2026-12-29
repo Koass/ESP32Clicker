@@ -13,20 +13,16 @@ jobs:
         os:
         - macos-15-intel
         - macos-15
+    env:
+      APP_MARKETING_VERSION: "2.7.1"
     steps:
     - name: Checkout
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-    - name: Stamp version info
-      run: |
-        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $GITHUB_RUN_NUMBER" ios/ESP32Clicker/ESP32Clicker/Info.plist
-        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.7.0" ios/ESP32Clicker/ESP32Clicker/Info.plist
-        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $GITHUB_RUN_NUMBER" ios/ESP32Clicker/ScreenOCRExtension/Info.plist
-        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.7.0" ios/ESP32Clicker/ScreenOCRExtension/Info.plist
     - name: Xcode version
       run: xcodebuild -version
     - name: Build unsigned iOS IPA (Release / iphoneos arm64)
       run: |
-        xcodebuild build           -project ios/ESP32Clicker/ESP32Clicker.xcodeproj           -scheme ESP32Clicker           -configuration Release           -sdk iphoneos           -destination "generic/platform=iOS"           -derivedDataPath build           CODE_SIGN_IDENTITY=""           CODE_SIGNING_REQUIRED=NO           CODE_SIGNING_ALLOWED=NO           CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER"
+        xcodebuild build           -project ios/ESP32Clicker/ESP32Clicker.xcodeproj           -scheme ESP32Clicker           -configuration Release           -sdk iphoneos           -destination "generic/platform=iOS"           -derivedDataPath build           CODE_SIGN_IDENTITY=""           CODE_SIGNING_REQUIRED=NO           CODE_SIGNING_ALLOWED=NO           MARKETING_VERSION="$APP_MARKETING_VERSION"           CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER"
     - name: Package Payload IPA
       run: |
         APP_PATH="build/Build/Products/Release-iphoneos/ESP32Clicker.app"

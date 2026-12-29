@@ -39,6 +39,17 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var httpServer: LoopbackHTTPServer?
     private var mainBridgeOK = false
     private var bridgeDetailText = "正在连接主 App 指令接收通道..."
+    private let statusCacheLock = NSLock()
+    private var cachedStatusData: Data? = nil
+    private var lastStatusCacheTime: TimeInterval = 0
+    private lazy var ocrRequest: VNRecognizeTextRequest = {
+        let r = VNRecognizeTextRequest()
+        r.recognitionLevel = .accurate
+        r.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+        r.usesLanguageCorrection = true
+        r.minimumTextHeight = 0.008
+        return r
+    }()
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         ciContext = CIContext()
@@ -47,23 +58,18 @@ final class SampleHandler: RPBroadcastSampleHandler {
             onConfigData: { [weak self] data in self?.applyConfigData(data) },
             onTestData: { [weak self] data in self?.handleTestData(data) },
             statusProvider: { [weak self] in
+                // 直接返回预编码缓存快照，HTTP 线程绝不被 ocrQueue 上的一次 OCR 阻塞
                 guard let self = self else { return Data() }
-                return self.ocrQueue.sync { () -> Data in
-                    self.status.updatedAt = Date().timeIntervalSince1970
-                    self.status.bleReady = self.mainBridgeOK
-                    self.status.broadcasting = true
-                    self.status.autoClickEffective = self.config.autoClick
-                    self.status.keywordsEffective = self.config.keywordsText
-                    self.status.bleDetail = self.bridgeDetailText
-                    let lf = self.readFrameTs()
-                    if lf > 0 { self.status.lastFrameAgeSec = max(0, Date().timeIntervalSince1970 - lf) }
-                    return (try? JSONEncoder().encode(self.status)) ?? Data()
-                }
+                self.statusCacheLock.lock()
+                let cached = self.cachedStatusData
+                self.statusCacheLock.unlock()
+                return cached ?? Data()
             }
         )
         httpServer = server
         server.start()
         fastCmdClient.start()
+        ocrQueue.async { [weak self] in self?.refreshStatusCache(force: true) }
 
         ocrQueue.async { [weak self] in
             guard let self = self else { return }
@@ -92,6 +98,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     override func broadcastFinished() {
         httpServer?.stop()
+        fastCmdClient.stop()
         ocrQueue.async { [weak self] in
             self?.status.broadcasting = false
         }
@@ -166,6 +173,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 UserDefaults.standard.set(encoded, forKey: "liveOCRConfigV1")
             }
             self.syncFrameFlagsToMainLock()
+            self.refreshStatusCache(force: true)
         }
     }
 
@@ -208,6 +216,27 @@ final class SampleHandler: RPBroadcastSampleHandler {
                     self.status.lastAction = reason + " 失败：主 App 未接收（指令未发出）"
                 }
             }
+        }
+    }
+
+    private func refreshStatusCache(force: Bool) {
+        // 在 ocrQueue 上调用：无锁占用 ocrQueue 地刷新缓存快照（节流 0.4s）
+        let now = Date().timeIntervalSince1970
+        if !force && now - lastStatusCacheTime < 0.4 { return }
+        lastStatusCacheTime = now
+        var snap = status
+        snap.updatedAt = now
+        snap.bleReady = mainBridgeOK
+        snap.broadcasting = true
+        snap.autoClickEffective = config.autoClick
+        snap.keywordsEffective = config.keywordsText
+        snap.bleDetail = bridgeDetailText
+        let lf = readFrameTs()
+        if lf > 0 { snap.lastFrameAgeSec = max(0, now - lf) }
+        if let data = try? JSONEncoder().encode(snap) {
+            statusCacheLock.lock()
+            cachedStatusData = data
+            statusCacheLock.unlock()
         }
     }
 
@@ -263,7 +292,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     private func runOCR(image: CGImage, grabUptime: TimeInterval) {
-        defer { syncFrameFlagsToMainLock(); resetBusy() }
+        defer { syncFrameFlagsToMainLock(); refreshStatusCache(force: false); resetBusy() }
         autoreleasepool {
             _runOCR(image: image, nowTs: Date().timeIntervalSince1970, grabUptime: grabUptime)
         }
@@ -297,11 +326,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         if (nowTs - lastAnalyzedTime) < ocrMinGap { return }
         lastAnalyzedTime = nowTs
 
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
-        request.usesLanguageCorrection = true
-        request.minimumTextHeight = 0.008
+        let request = ocrRequest // 复用配置好的 VNRecognizeTextRequest，减少每帧分配与发热
 
         let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
         let ocrStartUptime = ProcessInfo.processInfo.systemUptime
