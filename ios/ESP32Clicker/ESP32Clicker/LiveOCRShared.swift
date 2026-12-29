@@ -712,7 +712,15 @@ enum DeviceModelHelper {
 
 extension ClickParamsOnly {
     /// ipad 默认参数方案：与 iphone13 默认完全一致（可单独修改保存覆盖）
-    static var iPadDefault: ClickParamsOnly { return ClickParamsOnly.iPhone13Default }
+    static var iPadDefault: ClickParamsOnly {
+        return ClickParamsOnly(
+            preAX: 90, preAY: 96, preAIntervalMs: 120, preACount: 35,
+            triggerX: 50, triggerY: 62, actionX: 90, actionY: 96,
+            globalClickGapSec: 0, intervalSec: 0.2,
+            clickIntervalMs: 200, clickTimes: 2, tapTrigger: true,
+            trigClickTimes: 4, trigClickIntervalMs: 100, trigGapSec: 0, trigIntervalSec: 0.2
+        )
+    }
 
     /// iphone13 默认参数方案：统一识屏间隔 0.2s、触发 4 下×100ms、目标 2 下×200ms、最小间隔均0s
     static var iPhone13Default: ClickParamsOnly {

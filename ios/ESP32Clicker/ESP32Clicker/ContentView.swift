@@ -17,13 +17,13 @@ struct HomeMergedView: View {
     @ObservedObject private var hub = LiveOCRSyncHub.shared
 
     // 执行模式：0=先单A再实时找字，1=只点单A（纯单A），2=只实时找字
-    @State private var execMode: Int = 0
+    @State private var execMode: Int = 3
 
     @State private var targetHour: String = "05"
     @State private var targetMin: String = "00"
     @State private var targetSec: String = "00"
     @State private var targetMs: String = "0"
-    @State private var earlyMsText: String = "0"
+    @State private var earlyMsText: String = "700"
     @State private var ifPassedTomorrow: Bool = true
     @State private var countAutoFire: Bool = true
 
@@ -417,7 +417,7 @@ struct HomeMergedView: View {
             }
             HStack(spacing: 8) {
                 Text("提前量ms").font(.caption2)
-                TextField("0", text: $earlyMsText).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 50).font(.caption)
+                TextField("700", text: $earlyMsText).keyboardType(.numberPad).multilineTextAlignment(.center).textFieldStyle(.roundedBorder).frame(width: 50).font(.caption)
                 Toggle("点倒计时按钮后自动执行", isOn: $countAutoFire).font(.caption2)
             }
             Picker("执行模式", selection: $execMode) {

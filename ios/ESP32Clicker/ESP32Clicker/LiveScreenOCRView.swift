@@ -53,7 +53,7 @@ final class LiveOCRSyncHub: ObservableObject {
     @Published var textSavedNote: String = ""
     @Published var keepAliveEnabled: Bool = true
     // 音量- 紧急停止脚本
-    @Published var volumeStopEnabled: Bool = UserDefaults.standard.bool(forKey: "volumeMinusStopEnabled")
+    @Published var volumeStopEnabled: Bool = UserDefaults.standard.object(forKey: "volumeMinusStopEnabled") as? Bool ?? true
     @Published var volumeStopNote: String = ""
     private var volObservation: NSKeyValueObservation?
     private var lastObservedVol: Float = 0.5
@@ -151,8 +151,13 @@ final class LiveOCRSyncHub: ObservableObject {
             savedParamPresets.insert(SavedParamPreset(params: ClickParamsOnly.iPhone13Default, name: "iphone13"), at: 0)
             persistParamPresetsList()
         }
-        // 确保命名方案列表里有 ipad 方案（初始值与 iphone13 默认一致；若已存在不覆盖用户自定义）
-        if !savedParamPresets.contains(where: { $0.name == "ipad" }) {
+        // ipad 默认参数：单A(90,96)、目标(90,96)（一次性更新已种入的 ipad 方案一次）
+        if !UserDefaults.standard.bool(forKey: "ipadPresetPos90x96MigratedV1") {
+            savedParamPresets.removeAll { $0.name == "ipad" }
+            savedParamPresets.insert(SavedParamPreset(params: ClickParamsOnly.iPadDefault, name: "ipad"), at: 0)
+            UserDefaults.standard.set(true, forKey: "ipadPresetPos90x96MigratedV1")
+            persistParamPresetsList()
+        } else if !savedParamPresets.contains(where: { $0.name == "ipad" }) {
             savedParamPresets.insert(SavedParamPreset(params: ClickParamsOnly.iPadDefault, name: "ipad"), at: 0)
             persistParamPresetsList()
         }
@@ -230,7 +235,13 @@ final class LiveOCRSyncHub: ObservableObject {
             }
         }
         if keepAliveEnabled { startKeepAlive() }
-        if volumeStopEnabled { startVolumeStopWatch() }
+        // 默认开启「按音量-紧急停止脚本」：首次升级自动开启一次；已开启时确保监听器已挂载并抬音量基准
+        if !UserDefaults.standard.bool(forKey: "volumeMinusDefaultOnMigratedV1") {
+            UserDefaults.standard.set(true, forKey: "volumeMinusDefaultOnMigratedV1")
+            setVolumeStop(true)
+        } else if volumeStopEnabled {
+            setVolumeStop(true)
+        }
     }
 
     // MARK: - 音量- 键紧急停止
