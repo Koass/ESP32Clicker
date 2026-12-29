@@ -410,7 +410,7 @@ enum LoopbackHTTPClient {
                 packet.append(payload)
                 conn.send(content: packet, completion: .contentProcessed { _ in
                     LoopbackHTTPClient.receiveAll(conn, buffer: Data()) { data, code in
-                        finishOnce(data, code)
+                        finishOnce(data, code ?? 0)
                     }
                 })
             case .failed, .cancelled:
