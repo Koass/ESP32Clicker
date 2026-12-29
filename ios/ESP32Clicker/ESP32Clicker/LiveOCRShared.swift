@@ -5,13 +5,13 @@ import CryptoKit
 
 // MARK: - 回环通道安全基元（强制 127.0.0.1 监听 + 来源校验 + 共享令牌鉴权）
 enum LoopbackSecurity {
-    // 派生令牌：HMAC-SHA256(盐, identifierForVendor)，同机主 App 与扩展相同；二进制中不含明文固定 token
+    // 派生令牌：对固定常量做 HMAC-SHA256 在运行时计算（二进制无明文 token 字符串，且主 App 与扩展 100% 一致，不受 Sideloadly 重签 bundle id / identifierForVendor 差异影响）
     static let token: String = {
-        let vendor = UIDevice.current.identifierForVendor?.uuidString ?? "00000000-0000-0000-0000-000000000000"
-        let key = SymmetricKey(data: Data("ESP32Clicker.Loopback.Integrity.Salt.v2".utf8))
-        let mac = HMAC<SHA256>.authenticationCode(for: Data(vendor.utf8), using: key)
+        let key = SymmetricKey(data: Data("ESP32Clicker.Loopback.Salt.v3.Key".utf8))
+        let mac = HMAC<SHA256>.authenticationCode(for: Data("esp32clicker-loopback-shared-secret-payload-v3".utf8), using: key)
         return mac.map { String(format: "%02x", $0) }.joined()
     }()
+    static var lastStatusCode: Int = 0
 
     static func loopbackParams(port: UInt16, tcpOptions: NWProtocolTCP.Options? = nil) -> NWParameters {
         let p: NWParameters
@@ -22,8 +22,8 @@ enum LoopbackSecurity {
         }
         p.allowLocalEndpointReuse = true
         p.acceptLocalOnly = true
-        // requiredLocalEndpoint 的端口与 NWListener(using:on:) 指定端口保持完全一致，绑定 127.0.0.1:固定端口
-        p.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host("127.0.0.1"), port: NWEndpoint.Port(rawValue: port)!)
+        // 只锁 host 为 127.0.0.1 回环地址，端口用 .any 由 NWListener(using:on:) 的指定端口决定（防端口冲突导致监听启动失败）
+        p.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host("127.0.0.1"), port: NWEndpoint.Port.any)
         return p
     }
 
@@ -379,18 +379,21 @@ enum LoopbackHTTPClient {
         let lock = NSLock()
         var finished = false
 
-        func finishOnce(_ result: Data?) {
+        func finishOnce(_ result: Data?, _ httpCode: Int = 0) {
             lock.lock()
             let already = finished
             finished = true
             lock.unlock()
             if already { return }
             conn.cancel()
-            DispatchQueue.main.async { completion(result) }
+            DispatchQueue.main.async {
+                LoopbackSecurity.lastStatusCode = httpCode
+                completion(result)
+            }
         }
 
         q.asyncAfter(deadline: .now() + 1.5) {
-            finishOnce(nil)
+            finishOnce(nil, 0)
         }
 
         conn.stateUpdateHandler = { state in
@@ -406,10 +409,12 @@ enum LoopbackHTTPClient {
                 var packet = Data(text.utf8)
                 packet.append(payload)
                 conn.send(content: packet, completion: .contentProcessed { _ in
-                    LoopbackHTTPClient.receiveAll(conn, buffer: Data(), finish: finishOnce)
+                    LoopbackHTTPClient.receiveAll(conn, buffer: Data()) { data, code in
+                        finishOnce(data, code)
+                    }
                 })
             case .failed, .cancelled:
-                finishOnce(nil)
+                finishOnce(nil, 0)
             default:
                 break
             }
@@ -417,7 +422,7 @@ enum LoopbackHTTPClient {
         conn.start(queue: q)
     }
 
-    private static func receiveAll(_ conn: NWConnection, buffer: Data, finish: @escaping (Data?) -> Void) {
+    private static func receiveAll(_ conn: NWConnection, buffer: Data, finish: @escaping (Data?, Int?) -> Void) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 131072) { data, _, isComplete, error in
             if let data = data, !data.isEmpty {
                 var all = buffer
@@ -425,6 +430,10 @@ enum LoopbackHTTPClient {
                 if let headerRange = all.range(of: Data([13, 10, 13, 10])) {
                     let headerData = all.subdata(in: 0..<headerRange.lowerBound)
                     let headerText = String(data: headerData, encoding: .utf8) ?? ""
+                    let firstLine = headerText.components(separatedBy: "\r\n").first ?? ""
+                    var code = 0
+                    let parts = firstLine.components(separatedBy: " ")
+                    if parts.count >= 2 { code = Int(parts[1]) ?? 0 }
                     var contentLength = -1
                     for line in headerText.components(separatedBy: "\r\n") {
                         if line.lowercased().hasPrefix("content-length:") {
@@ -432,20 +441,22 @@ enum LoopbackHTTPClient {
                         }
                     }
                     if contentLength >= 0 && contentLength <= 65536 && all.count - headerRange.upperBound >= contentLength {
-                        guard headerText.hasPrefix("HTTP/1.1 200") else { finish(nil); return }
-                        let body = all.subdata(in: headerRange.upperBound..<(headerRange.upperBound + contentLength))
-                        finish(body)
+                        if code == 200 {
+                            finish(all.subdata(in: headerRange.upperBound..<(headerRange.upperBound + contentLength)), 200)
+                        } else {
+                            finish(nil, code > 0 ? code : 0)
+                        }
                         return
                     }
-                    if all.count > 65536 { finish(nil); return }
+                    if all.count > 65536 { finish(nil, code > 0 ? code : 0); return }
                 }
                 receiveAll(conn, buffer: all, finish: finish)
             } else if isComplete || error != nil {
                 if let headerRange = buffer.range(of: Data([13, 10, 13, 10])),
                    String(data: buffer.subdata(in: 0..<headerRange.lowerBound), encoding: .utf8)?.hasPrefix("HTTP/1.1 200") == true {
-                    finish(buffer.subdata(in: headerRange.upperBound..<buffer.count))
+                    finish(buffer.subdata(in: headerRange.upperBound..<buffer.count), 200)
                 } else {
-                    finish(nil)
+                    finish(nil, 0)
                 }
             } else {
                 receiveAll(conn, buffer: buffer, finish: finish)

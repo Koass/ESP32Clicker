@@ -42,7 +42,7 @@
 
 #define DEVICE_NAME   "ESP32-Mouse"
 // 刷固件时由刷机脚本替换的固定长度随机名槽（10 个字符 + 结尾 NUL），不依赖 NVS，重启保持不变
-static char g_bakedBleName[12] = "Mouse-XHBU";
+static char g_bakedBleName[12] = "Mouse-SPK6";
 #define BOOT_PIN      9
 
 #define NUS_SERVICE_UUID "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -895,7 +895,7 @@ void setup() {
   delay(200);
   pinMode(BOOT_PIN, INPUT_PULLUP);
 
-  Serial.println("=== ESP32-C3 HID Clicker v2.6.5 启动（单设备独占连接+免PIN自动配对版） ===");
+  Serial.println("=== ESP32-C3 HID Clicker v2.6.6 启动（刷机随机蓝牙名+单设备独占版） ===");
 
   // 若镜像已被刷机脚本写入随机名则用随机名，否则回退默认名
   String baked = String(g_bakedBleName);

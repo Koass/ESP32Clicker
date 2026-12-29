@@ -487,11 +487,21 @@ final class LiveOCRSyncHub: ObservableObject {
                     }
                 }
             } else {
+                let code = LoopbackSecurity.lastStatusCode
                 self.finishPushCycle()
                 self.bridgeOnline = false
-                self.syncNote = "等待扩展运行：请先点蓝色按钮开启屏幕直播"
+                self.syncNote = "等待扩展运行：需要实时找字时请点蓝色按钮开启屏幕直播"
                 if manual {
-                    self.manualSyncResult = "同步失败：扩展尚未运行（请先开启屏幕直播后等 3 秒再点）"
+                    if code == 403 {
+                        self.manualSyncResult = "同步失败：回环鉴权被拒绝（HTTP 403），请彻底划掉 App 和抓屏后重开"
+                    } else if code != 0 {
+                        self.manualSyncResult = "同步失败：扩展返回 HTTP \(code)"
+                    } else if !self.config.autoClick {
+                        // 纯蓝牙单A/停止等不依赖扩展实时识别的操作：保留蓝牙成功提示，不弹“扩展尚未运行”
+                        self.syncNote = "纯蓝牙模式运行中（未开启抓屏扩展，属正常状态）"
+                    } else {
+                        self.manualSyncResult = "扩展未连接：实时找字/并行识别需先点首页蓝钮开启系统屏幕直播，开好后等 3 秒再点开始"
+                    }
                 }
             }
         }
