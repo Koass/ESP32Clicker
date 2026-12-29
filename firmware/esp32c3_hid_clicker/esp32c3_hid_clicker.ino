@@ -249,6 +249,8 @@ void stopJob(bool sendAck) {
 void startJob(uint64_t delayUs, uint32_t intervalMs, int32_t times, bool useAbs, uint16_t ax, uint16_t ay, bool moveEach) {
   stopJob(false);
   if (intervalMs < 30) intervalMs = 30;
+  if (intervalMs > 600000) intervalMs = 600000;
+  if (times > 1000000) times = 1000000;
   g_job.active = true;
   g_job.phase = PH_WAIT_START;
   g_job.useAbsPos = useAbs;
@@ -281,8 +283,11 @@ void startJob(uint64_t delayUs, uint32_t intervalMs, int32_t times, bool useAbs,
 }
 
 void startDualJob(uint64_t delayUs, uint32_t intervalMs, int32_t rounds, uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2) {
-  // 双坐标交替：每轮 = A 点一下 + B 点一下，共 2*rounds 次点击；rounds<=0 为无限轮
-  startJob(delayUs, intervalMs, (rounds <= 0) ? 0 : (rounds * 2), true, x1, y1, false);
+  // 双坐标交替：先钳制 rounds 并用 int64 计算 2*rounds，防 int32 溢出变负数导致无限连点
+  if (rounds < 0) rounds = 0;
+  if (rounds > 1000000) rounds = 1000000;
+  int32_t totalTaps = (rounds == 0) ? 0 : (int32_t)((int64_t)rounds * 2LL);
+  startJob(delayUs, intervalMs, totalTaps, true, x1, y1, false);
   g_job.dualMode = true;
   g_job.onSecond = false;
   g_job.absX2 = (x2 > ABS_MAX) ? ABS_MAX : x2;
@@ -293,8 +298,13 @@ void startDualJob(uint64_t delayUs, uint32_t intervalMs, int32_t rounds, uint16_
 }
 
 void startABSeqJob(uint64_t delayUs, uint32_t intervalMs, int32_t aOnlyCount, int32_t abRounds, uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2) {
-  // 阶段 1：只点 A（useAbsPos=true, dualMode=false），阶段 2：切到 AB 交替
-  startJob(delayUs, intervalMs, (abRounds <= 0) ? 0 : (abRounds * 2), true, x1, y1, false);
+  // 阶段 1：只点 A，阶段 2：AB 交替；先钳制并用 int64 计算防溢出
+  if (aOnlyCount < 0) aOnlyCount = 0;
+  if (aOnlyCount > 1000000) aOnlyCount = 1000000;
+  if (abRounds < 0) abRounds = 0;
+  if (abRounds > 1000000) abRounds = 1000000;
+  int32_t abTaps = (abRounds == 0) ? 0 : (int32_t)((int64_t)abRounds * 2LL);
+  startJob(delayUs, intervalMs, abTaps, true, x1, y1, false);
   g_job.absX2 = (x2 > ABS_MAX) ? ABS_MAX : x2;
   g_job.absY2 = (y2 > ABS_MAX) ? ABS_MAX : y2;
   g_job.stageAOnly = (aOnlyCount > 0);
@@ -375,9 +385,13 @@ void handleCommand(String cmd) {
       long abRounds = atol(tk[4].c_str());
       if (!g_clockSynced) { notifyText("ERR clock not synced (send TIME first)"); return; }
       int64_t nowMs = (int64_t)(epochNowUs() / 1000LL);
+      if (targetMs < 1600000000000LL || targetMs > 4102444800000LL) { notifyText("ERR invalid targetMs"); return; }
+      if (targetMs < 1600000000000LL || targetMs > 4102444800000LL) { notifyText("ERR invalid targetMs"); return; }
       int64_t diffMs = targetMs - nowMs;
       if (diffMs < -2000) { notifyText("ERR target time already passed"); return; }
       if (diffMs < 0) diffMs = 0;
+      if (diffMs > 604800000LL) { notifyText("ERR target too far (max 7d)"); return; }
+      if (diffMs > 604800000LL) { notifyText("ERR target too far (max 7d)"); return; }
       if (intervalMs < 80) intervalMs = 80;
       uint16_t x1 = (uint16_t)constrain(atol(tk[5].c_str()), 0L, (long)ABS_MAX);
       uint16_t y1 = (uint16_t)constrain(atol(tk[6].c_str()), 0L, (long)ABS_MAX);
@@ -509,6 +523,9 @@ void handleCommand(String cmd) {
   } else if (cmd.startsWith("MOVE ")) {
     int dx = 0, dy = 0;
     if (sscanf(cmd.c_str(), "MOVE %d %d", &dx, &dy) == 2) {
+      // 安全加固：与 MOVECLICK 对齐钳制 ±3000，防超大位移阻塞蓝牙主机任务数小时
+      if (dx > 3000) dx = 3000; if (dx < -3000) dx = -3000;
+      if (dy > 3000) dy = 3000; if (dy < -3000) dy = -3000;
       stopJob(false);
       while (dx != 0 || dy != 0) {
         int stepX = constrain(dx, -127, 127);
@@ -578,12 +595,20 @@ void handleCommand(String cmd) {
         return;
       }
       int64_t nowMs = (int64_t)(epochNowUs() / 1000LL);
+      if (targetMs < 1600000000000LL || targetMs > 4102444800000LL) {
+        notifyText("ERR invalid targetMs");
+        return;
+      }
       int64_t diffMs = targetMs - nowMs;
       if (diffMs < -2000) {
         notifyText("ERR target time already passed");
         return;
       }
       if (diffMs < 0) diffMs = 0;
+      if (diffMs > 604800000LL) {
+        notifyText("ERR target too far (max 7d)");
+        return;
+      }
       if (intervalMs < 30) intervalMs = 30;
       bool hasPos = false;
       uint16_t ax = 0, ay = 0;
@@ -808,7 +833,7 @@ void setup() {
   delay(200);
   pinMode(BOOT_PIN, INPUT_PULLUP);
 
-  Serial.println("=== ESP32-C3 HID Clicker v2.6.1 启动（含FASTAT极速首按，刷固件随机名不变） ===");
+  Serial.println("=== ESP32-C3 HID Clicker v2.6.2 启动（安全加固版，固定蓝牙名不变） ===");
 
   // 若镜像已被刷机脚本写入随机名则用随机名，否则回退默认名
   String baked = String(g_bakedBleName);
@@ -832,8 +857,9 @@ void setup() {
   g_inputAbsMouse = hid->getInputReport(2); // 绝对鼠标：5 字节负载
 
   NimBLEService* nusService = pServer->createService(NUS_SERVICE_UUID);
+  // 安全加固：NUS 写特征要求链路已加密（需配对密钥），未配对陌生设备无法直接下发 AUTOAT/CLEARBONDS
   NimBLECharacteristic* nusRx = nusService->createCharacteristic(
-      NUS_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+      NUS_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC);
   nusRx->setCallbacks(new RxCallbacks());
   g_nusTx = nusService->createCharacteristic(NUS_TX_UUID, NIMBLE_PROPERTY::NOTIFY);
 
@@ -845,6 +871,7 @@ void setup() {
   pAdv->setName(g_bakedBleName);
   pAdv->start();
 
+  g_rxBuffer.reserve(256);
   Serial.println("广播已开启：固定蓝牙名 " + String(g_bakedBleName));
   Serial.println("新功能指令：ABSEQ / ATABSEQ / DUAL / ATDUAL / TAPAT / TIME / NOW / AT / CLEARBONDS");
 }

@@ -1,6 +1,8 @@
 name: Build iOS IPA (ESP32Clicker)
 'on':
   workflow_dispatch: {}
+permissions:
+  contents: read
 jobs:
   build-ipa:
     runs-on: ${{ matrix.os }}
@@ -13,27 +15,29 @@ jobs:
         - macos-15
     steps:
     - name: Checkout
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+    - name: Stamp version info
+      run: |
+        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $GITHUB_RUN_NUMBER" ios/ESP32Clicker/ESP32Clicker/Info.plist
+        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.7.0" ios/ESP32Clicker/ESP32Clicker/Info.plist
+        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $GITHUB_RUN_NUMBER" ios/ESP32Clicker/ScreenOCRExtension/Info.plist
+        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.7.0" ios/ESP32Clicker/ScreenOCRExtension/Info.plist
     - name: Xcode version
       run: xcodebuild -version
     - name: Build unsigned iOS IPA (Release / iphoneos arm64)
-      run: "xcodebuild build \\\n  -project ios/ESP32Clicker/ESP32Clicker.xcodeproj \\\n  -scheme ESP32Clicker \\\n  -configuration Release \\\n  -sdk iphoneos \\\n  -destination \"generic/platform=iOS\" \\\n  -derivedDataPath build \\\n  CODE_SIGN_IDENTITY=\"\" \\\n  CODE_SIGNING_REQUIRED=NO \\\n  CODE_SIGNING_ALLOWED=NO"
+      run: |
+        xcodebuild build           -project ios/ESP32Clicker/ESP32Clicker.xcodeproj           -scheme ESP32Clicker           -configuration Release           -sdk iphoneos           -destination "generic/platform=iOS"           -derivedDataPath build           CODE_SIGN_IDENTITY=""           CODE_SIGNING_REQUIRED=NO           CODE_SIGNING_ALLOWED=NO           CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER"
     - name: Package Payload IPA
-      run: 'APP_PATH="build/Build/Products/Release-iphoneos/ESP32Clicker.app"
-
+      run: |
+        APP_PATH="build/Build/Products/Release-iphoneos/ESP32Clicker.app"
         test -d "$APP_PATH"
-
         rm -rf Payload && mkdir -p Payload
-
         cp -R "$APP_PATH" Payload/
-
         rm -rf Payload/ESP32Clicker.app/_CodeSignature
-
         zip -qr ESP32Clicker-unsigned.ipa Payload
-
-        ls -lh ESP32Clicker-unsigned.ipa'
+        ls -lh ESP32Clicker-unsigned.ipa
     - name: Upload IPA
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
         name: ESP32Clicker-IPA-${{ matrix.os }}
         path: ESP32Clicker-unsigned.ipa

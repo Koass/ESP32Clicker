@@ -68,7 +68,9 @@ struct HomeMergedView: View {
         var ts = base.timeIntervalSince1970 + Double(msOff) / 1000.0
         let nowTs = hub.calibratedNowEpochMs() / 1000.0
         if ts <= nowTs - 0.05 {
-            if ifPassedTomorrow { ts += 86400 } else { return nil }
+            if ifPassedTomorrow {
+                ts = Calendar.current.date(byAdding: .day, value: 1, to: Date(timeIntervalSince1970: ts))?.timeIntervalSince1970 ?? (ts + 86400)
+            } else { return nil }
         }
         return Int64((ts * 1000.0).rounded())
     }
@@ -375,7 +377,8 @@ struct HomeMergedView: View {
             targetText = hub.config.targetWordsText ?? "立即支付"
             syncTextFieldsFromConfig()
         }
-        .onReceive(hub.$config) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("LiveOCRPresetAutoApplied"))) { _ in
+            // 仅在自动套用方案真正发生时同步一次输入框，绝不监听 config 每次变动覆盖用户打字
             self.syncTextFieldsFromConfig()
         }
     }

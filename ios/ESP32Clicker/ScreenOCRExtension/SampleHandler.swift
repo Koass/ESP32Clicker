@@ -31,6 +31,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var lastFrameTime: TimeInterval = 0
     private var lastFrameTimestamp: TimeInterval = 0
     private let frameLock = NSLock()
+    private var frameSafeParallelWait: Bool = false   // 仅在 frameLock 内读写，供 ReplayKit 回调线程安全读取
+    private var frameSafeTriggerBurstEnd: TimeInterval = 0 // 仅在 frameLock 内读写
 
     private var ciContext: CIContext?
     private let fastCmdClient = FastCommandTCPClient(port: 18767)
@@ -69,6 +71,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                let decoded = try? JSONDecoder().decode(LiveOCRConfig.self, from: saved) {
                 self.config = decoded
             }
+            self.syncFrameFlagsToMainLock()
             self.status.broadcasting = true
             self.status.lastAction = "后台抓屏识别已启动（指令由主 App 蓝牙统一发送）"
             self.startBridgeHeartbeat()
@@ -162,6 +165,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             if let encoded = try? JSONEncoder().encode(newConfig) {
                 UserDefaults.standard.set(encoded, forKey: "liveOCRConfigV1")
             }
+            self.syncFrameFlagsToMainLock()
         }
     }
 
@@ -207,6 +211,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
+    private func syncFrameFlagsToMainLock() {
+        // 在 ocrQueue 上调用：把最新并行/触发盯屏状态写入 frameLock 保护的镜像字段
+        frameLock.lock()
+        frameSafeParallelWait = config.effectiveParallelMode && !parallelSwitchedToOCR && config.autoClick
+        frameSafeTriggerBurstEnd = triggerBurstEndTime
+        frameLock.unlock()
+    }
+
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         guard sampleBufferType == .video, CMSampleBufferIsValid(sampleBuffer) else { return }
 
@@ -214,8 +226,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
         lastFrameTimestamp = Date().timeIntervalSince1970
         let nowTs = lastFrameTimestamp
         let grabUptime = ProcessInfo.processInfo.systemUptime
-        let parallelWait = config.effectiveParallelMode && !parallelSwitchedToOCR && config.autoClick
-        let watchingBurstFrame = nowTs < triggerBurstEndTime
+        // 在 frameLock 内只读镜像字段，彻底消除与 ocrQueue 的跨线程数据竞争
+        let parallelWait = frameSafeParallelWait
+        let watchingBurstFrame = nowTs < frameSafeTriggerBurstEnd
         let frameMinGap: TimeInterval = (parallelWait || watchingBurstFrame) ? 0.02 : 0.15
         if isProcessingFrame || (nowTs - lastFrameTime) < frameMinGap {
             frameLock.unlock()
@@ -250,7 +263,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     private func runOCR(image: CGImage, grabUptime: TimeInterval) {
-        defer { resetBusy() }
+        defer { syncFrameFlagsToMainLock(); resetBusy() }
         autoreleasepool {
             _runOCR(image: image, nowTs: Date().timeIntervalSince1970, grabUptime: grabUptime)
         }

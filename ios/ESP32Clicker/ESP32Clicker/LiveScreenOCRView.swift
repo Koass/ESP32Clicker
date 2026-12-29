@@ -143,20 +143,36 @@ final class LiveOCRSyncHub: ObservableObject {
         }
         // iphone13 默认参数升级为 触发4下×100ms/间隔0s、目标2下×200ms/间隔0s（一次性覆盖旧 iphone13 默认方案一次）
         if !UserDefaults.standard.bool(forKey: "iphone13Preset4x2MigratedV1") {
-            savedParamPresets.removeAll { $0.name == "iphone13" }
-            savedParamPresets.insert(SavedParamPreset(params: ClickParamsOnly.iPhone13Default, name: "iphone13"), at: 0)
+            if let idx = savedParamPresets.firstIndex(where: { $0.name == "iphone13" }) {
+                let ep = savedParamPresets[idx].params
+                // 仅当现有 iphone13 仍是旧默认（坐标85/92且触发2下目标1下）才覆盖；用户改过的一律保留
+                if ep.preAX == 85 && ep.preAY == 92 && ep.actionX == 85 && ep.actionY == 92 && ep.trigClickTimes == 2 && ep.clickTimes == 1 {
+                    savedParamPresets[idx] = SavedParamPreset(params: ClickParamsOnly.iPhone13Default, name: "iphone13")
+                    persistParamPresetsList()
+                }
+            } else {
+                savedParamPresets.insert(SavedParamPreset(params: ClickParamsOnly.iPhone13Default, name: "iphone13"), at: 0)
+                persistParamPresetsList()
+            }
             UserDefaults.standard.set(true, forKey: "iphone13Preset4x2MigratedV1")
-            persistParamPresetsList()
         } else if !savedParamPresets.contains(where: { $0.name == "iphone13" }) {
             savedParamPresets.insert(SavedParamPreset(params: ClickParamsOnly.iPhone13Default, name: "iphone13"), at: 0)
             persistParamPresetsList()
         }
         // ipad 默认参数：单A(90,96)、目标(90,96)（一次性更新已种入的 ipad 方案一次）
         if !UserDefaults.standard.bool(forKey: "ipadPresetPos90x96MigratedV1") {
-            savedParamPresets.removeAll { $0.name == "ipad" }
-            savedParamPresets.insert(SavedParamPreset(params: ClickParamsOnly.iPadDefault, name: "ipad"), at: 0)
+            if let idx = savedParamPresets.firstIndex(where: { $0.name == "ipad" }) {
+                let ep = savedParamPresets[idx].params
+                // 仅当现有 ipad 仍是旧默认坐标 (85,92) 才升级为 (90,96)；用户自定义过坐标的一律保留
+                if ep.preAX == 85 && ep.preAY == 92 && ep.actionX == 85 && ep.actionY == 92 {
+                    savedParamPresets[idx] = SavedParamPreset(params: ClickParamsOnly.iPadDefault, name: "ipad")
+                    persistParamPresetsList()
+                }
+            } else {
+                savedParamPresets.insert(SavedParamPreset(params: ClickParamsOnly.iPadDefault, name: "ipad"), at: 0)
+                persistParamPresetsList()
+            }
             UserDefaults.standard.set(true, forKey: "ipadPresetPos90x96MigratedV1")
-            persistParamPresetsList()
         } else if !savedParamPresets.contains(where: { $0.name == "ipad" }) {
             savedParamPresets.insert(SavedParamPreset(params: ClickParamsOnly.iPadDefault, name: "ipad"), at: 0)
             persistParamPresetsList()
@@ -238,9 +254,12 @@ final class LiveOCRSyncHub: ObservableObject {
         // 默认开启「按音量-紧急停止脚本」：首次升级自动开启一次；已开启时确保监听器已挂载并抬音量基准
         if !UserDefaults.standard.bool(forKey: "volumeMinusDefaultOnMigratedV1") {
             UserDefaults.standard.set(true, forKey: "volumeMinusDefaultOnMigratedV1")
-            setVolumeStop(true)
+            volumeStopEnabled = true
+            UserDefaults.standard.set(true, forKey: "volumeMinusStopEnabled")
+            startVolumeStopWatch() // 冷启动只挂监听，不静默篡改系统音量；用户手动开关时才调基准音量
+            volumeStopNote = "已默认开启音量-紧急停止监听"
         } else if volumeStopEnabled {
-            setVolumeStop(true)
+            startVolumeStopWatch()
         }
     }
 
@@ -525,6 +544,7 @@ final class LiveOCRSyncHub: ObservableObject {
 
     /// 处理扩展经 18766 发来的指令：PARA_SWITCH_OCR 会「彻底停止 A 点击并切到 OCR 接管」，PARA_TAPAT 插点后恢复 A，其余指令原样转发蓝牙
     private func handleIncomingLoopbackCommand(_ cmd: String) {
+        guard cmd.utf8.count <= 1024 else { return }
         if cmd.hasPrefix("PARA_SWITCH_OCR ") {
             guard parallelSessionActive else { return }
             // 立即关闭并行 A 会话并取消任何待恢复任务，确保 A 永久停止
@@ -559,7 +579,9 @@ final class LiveOCRSyncHub: ObservableObject {
         }
 
         guard cmd.hasPrefix("PARA_TAPAT ") else {
-            bleRef?.send(cmd)
+            // 安全白名单：回环通道只允许点击/移动/停止类指令，严禁通过网络下发 CLEARBONDS 清配对或其它危险指令
+            let allowed = (cmd == "STOP" || cmd == "PING" || cmd.hasPrefix("TAPAT ") || cmd.hasPrefix("FASTAT ") || cmd.hasPrefix("MOVEAT ") || cmd.hasPrefix("AUTOAT ") || cmd.hasPrefix("MOVE "))
+            if allowed { bleRef?.send(cmd) }
             return
         }
         guard parallelSessionActive, config.autoClick else { return }
@@ -675,6 +697,7 @@ final class LiveOCRSyncHub: ObservableObject {
         if let d = try? JSONEncoder().encode(currentClickParamsSnapshot()) {
             UserDefaults.standard.set(d, forKey: paramsOnlyKey)
         }
+        NotificationCenter.default.post(name: Notification.Name("LiveOCRPresetAutoApplied"), object: nil)
     }
 
     private func applyAutoPresetForCurrentDevice(isStartup: Bool) {

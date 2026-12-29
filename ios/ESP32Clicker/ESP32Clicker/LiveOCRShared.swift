@@ -1,6 +1,48 @@
 import Foundation
 import Network
 
+// MARK: - 回环通道安全基元（强制 127.0.0.1 监听 + 来源校验 + 共享令牌鉴权）
+enum LoopbackSecurity {
+    static let token = "ESPC3_OCR_LB_9K4M7P2Q8X_SHARED"
+
+    static func loopbackParams(tcpOptions: NWProtocolTCP.Options? = nil) -> NWParameters {
+        let p: NWParameters
+        if let t = tcpOptions {
+            p = NWParameters(tls: nil, tcp: t)
+        } else {
+            p = NWParameters.tcp
+        }
+        p.allowLocalEndpointReuse = true
+        p.acceptLocalOnly = true
+        // port 用 .any 让 Listener 指定端口，host 锁死 127.0.0.1（不监听 0.0.0.0 外部网卡）
+        p.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host("127.0.0.1"), port: NWEndpoint.Port.any)
+        return p
+    }
+
+    static func isLoopbackConnection(_ conn: NWConnection) -> Bool {
+        guard case .hostPort(let host, _) = conn.endpoint else { return false }
+        switch host {
+        case .ipv4(let v4):
+            return v4.rawValue.first == UInt8(127)
+        case .ipv6(let v6):
+            let b = Array(v6.rawValue)
+            return b.count == 16 && b.dropLast().allSatisfy { $0 == 0 } && b.last == 1
+        case .name(let n, _):
+            return n == "localhost" || n == "::1" || n.hasPrefix("127.")
+        default:
+            return false
+        }
+    }
+
+    static func hasValidTokenHeader(_ headerText: String) -> Bool {
+        for line in headerText.components(separatedBy: "\r\n") where line.lowercased().hasPrefix("x-auth-token:") {
+            let val = line.dropFirst("x-auth-token:".count).trimmingCharacters(in: .whitespaces)
+            return val == token
+        }
+        return false
+    }
+}
+
 struct OCRRuleItem: Codable {
     var id: UUID = UUID()
     var keyword: String
@@ -111,7 +153,7 @@ struct LiveOCRConfig: Codable {
     var effectivePreAX: Double { min(100.0, max(0.0, preAX ?? 85.0)) }
     var effectivePreAY: Double { min(100.0, max(0.0, preAY ?? 92.0)) }
     var effectivePreAIntervalMs: Int { max(30, min(10000, preAIntervalMs ?? 120)) }
-    var effectivePreACount: Int { max(1, min(500, preACount ?? 35)) }
+    var effectivePreACount: Int { max(1, min(100000, preACount ?? 35)) }
 
     var effectiveBlockKeywordsText: String {
         blockKeywordsText ?? "" // 默认不排除词，避免“支付”挡住“立即支付”
@@ -192,6 +234,7 @@ struct LiveOCRStatus: Codable {
 
 final class LoopbackHTTPServer {
     private var listener: NWListener?
+    private var activeConns = 0
     private let queue = DispatchQueue(label: "loopback.http.server")
     private let onConfigData: (Data) -> Void
     private let onTestData: (Data) -> Void
@@ -206,11 +249,16 @@ final class LoopbackHTTPServer {
     func start() {
         stop()
         do {
-            let params = NWParameters.tcp
-            params.allowLocalEndpointReuse = true
+            let params = LoopbackSecurity.loopbackParams()
             let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: 18765)!)
             l.newConnectionHandler = { [weak self] conn in
-                self?.handleConnection(conn)
+                guard let self = self else { conn.cancel(); return }
+                guard LoopbackSecurity.isLoopbackConnection(conn), self.activeConns < 16 else {
+                    conn.cancel()
+                    return
+                }
+                self.activeConns += 1
+                self.handleConnection(conn)
             }
             l.stateUpdateHandler = { _ in }
             l.start(queue: queue)
@@ -226,6 +274,14 @@ final class LoopbackHTTPServer {
     }
 
     private func handleConnection(_ conn: NWConnection) {
+        var counted = true
+        conn.stateUpdateHandler = { [weak self] st in
+            if case .cancelled = st {
+                if counted { counted = false; self?.activeConns = max(0, (self?.activeConns ?? 1) - 1) }
+            } else if case .failed = st {
+                if counted { counted = false; self?.activeConns = max(0, (self?.activeConns ?? 1) - 1) }
+            }
+        }
         conn.start(queue: queue)
         receiveRequest(conn, buffer: Data())
     }
@@ -242,11 +298,20 @@ final class LoopbackHTTPServer {
                 let headerText = String(data: headerData, encoding: .utf8) ?? ""
                 let lines = headerText.components(separatedBy: "\r\n")
                 let firstLine = lines.first ?? ""
+                // 鉴权：无有效共享令牌直接 403，绝不执行配置修改或返回状态
+                guard LoopbackSecurity.hasValidTokenHeader(headerText) else {
+                    self.respond(conn, Data("forbidden".utf8), statusCode: 403)
+                    return
+                }
                 var contentLength = 0
                 for line in lines.dropFirst() {
                     if line.lowercased().hasPrefix("content-length:") {
                         contentLength = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
                     }
+                }
+                guard contentLength >= 0 && contentLength <= 65536 else {
+                    self.respond(conn, Data("bad length".utf8), statusCode: 403)
+                    return
                 }
                 let bodyStart = headerRange.upperBound
                 if buf.count - bodyStart >= contentLength || isComplete {
@@ -268,7 +333,7 @@ final class LoopbackHTTPServer {
                 self.respond(conn, self.statusProvider())
                 return
             }
-            if buf.count > 262144 {
+            if buf.count > 65536 {
                 conn.cancel()
                 return
             }
@@ -276,8 +341,9 @@ final class LoopbackHTTPServer {
         }
     }
 
-    private func respond(_ conn: NWConnection, _ body: Data) {
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+    private func respond(_ conn: NWConnection, _ body: Data, statusCode: Int = 200) {
+        let reason = (statusCode == 200) ? "OK" : "Forbidden"
+        let head = "HTTP/1.1 \(statusCode) \(reason)\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         var packet = Data(head.utf8)
         packet.append(body)
         conn.send(content: packet, completion: .contentProcessed { _ in
@@ -314,7 +380,7 @@ enum LoopbackHTTPClient {
             switch state {
             case .ready:
                 let reqPath = path ?? (method == "POST" ? "/config" : "/status")
-                var text = "\(method) \(reqPath) HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+                var text = "\(method) \(reqPath) HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Auth-Token: \(LoopbackSecurity.token)\r\nConnection: close\r\n"
                 let payload = body ?? Data()
                 if method == "POST" {
                     text += "Content-Type: application/json\r\nContent-Length: \(payload.count)\r\n"
@@ -348,15 +414,18 @@ enum LoopbackHTTPClient {
                             contentLength = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? -1
                         }
                     }
-                    if contentLength >= 0 && all.count - headerRange.upperBound >= contentLength {
+                    if contentLength >= 0 && contentLength <= 65536 && all.count - headerRange.upperBound >= contentLength {
+                        guard headerText.hasPrefix("HTTP/1.1 200") else { finish(nil); return }
                         let body = all.subdata(in: headerRange.upperBound..<(headerRange.upperBound + contentLength))
                         finish(body)
                         return
                     }
+                    if all.count > 65536 { finish(nil); return }
                 }
                 receiveAll(conn, buffer: all, finish: finish)
             } else if isComplete || error != nil {
-                if let headerRange = buffer.range(of: Data([13, 10, 13, 10])) {
+                if let headerRange = buffer.range(of: Data([13, 10, 13, 10])),
+                   String(data: buffer.subdata(in: 0..<headerRange.lowerBound), encoding: .utf8)?.hasPrefix("HTTP/1.1 200") == true {
                     finish(buffer.subdata(in: headerRange.upperBound..<buffer.count))
                 } else {
                     finish(nil)
@@ -376,6 +445,7 @@ struct LiveTestRequest: Codable {
 
 final class LoopbackCommandServer {
     private var listener: NWListener?
+    private var activeConns = 0
     private let queue = DispatchQueue(label: "app.cmd.server.queue")
     private let onCommand: (String) -> Void
 
@@ -386,11 +456,16 @@ final class LoopbackCommandServer {
     func start() {
         stop()
         do {
-            let params = NWParameters.tcp
-            params.allowLocalEndpointReuse = true
+            let params = LoopbackSecurity.loopbackParams()
             let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: 18766)!)
             l.newConnectionHandler = { [weak self] conn in
-                self?.handle(conn, buffer: Data())
+                guard let self = self else { conn.cancel(); return }
+                guard LoopbackSecurity.isLoopbackConnection(conn), self.activeConns < 16 else {
+                    conn.cancel()
+                    return
+                }
+                self.activeConns += 1
+                self.handle(conn, buffer: Data())
             }
             l.start(queue: queue)
             listener = l
@@ -405,6 +480,14 @@ final class LoopbackCommandServer {
     }
 
     private func handle(_ conn: NWConnection, buffer: Data) {
+        var counted = true
+        conn.stateUpdateHandler = { [weak self] st in
+            if case .cancelled = st {
+                if counted { counted = false; self?.activeConns = max(0, (self?.activeConns ?? 1) - 1) }
+            } else if case .failed = st {
+                if counted { counted = false; self?.activeConns = max(0, (self?.activeConns ?? 1) - 1) }
+            }
+        }
         conn.start(queue: queue)
         receive(conn, buffer: buffer)
     }
@@ -420,9 +503,17 @@ final class LoopbackCommandServer {
                 let headText = String(data: buf.subdata(in: 0..<r.lowerBound), encoding: .utf8) ?? ""
                 let lines = headText.components(separatedBy: "\r\n")
                 let first = lines.first ?? ""
+                guard LoopbackSecurity.hasValidTokenHeader(headText) else {
+                    self.reply(conn, "Forbidden", statusCode: 403)
+                    return
+                }
                 var clen = 0
                 for line in lines.dropFirst() where line.lowercased().hasPrefix("content-length:") {
                     clen = Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)) ?? 0
+                }
+                guard clen >= 0 && clen <= 16384 else {
+                    self.reply(conn, "Bad Length", statusCode: 403)
+                    return
                 }
                 let bodyStart = r.upperBound
                 if buf.count - bodyStart >= clen || isComplete {
@@ -442,13 +533,18 @@ final class LoopbackCommandServer {
                 self.reply(conn, "OK")
                 return
             }
+            if buf.count > 65536 {
+                self.reply(conn, "Too Large", statusCode: 403)
+                return
+            }
             self.receive(conn, buffer: buf)
         }
     }
 
-    private func reply(_ conn: NWConnection, _ text: String) {
+    private func reply(_ conn: NWConnection, _ text: String, statusCode: Int = 200) {
+        let reason = (statusCode == 200) ? "OK" : "Forbidden"
         let b = Data(text.utf8)
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: \(b.count)\r\nConnection: close\r\n\r\n"
+        let head = "HTTP/1.1 \(statusCode) \(reason)\r\nContent-Type: text/plain\r\nContent-Length: \(b.count)\r\nConnection: close\r\n\r\n"
         var all = Data(head.utf8)
         all.append(b)
         conn.send(content: all, completion: .contentProcessed { _ in conn.cancel() })
@@ -517,10 +613,13 @@ final class FastCommandTCPServer {
     private let onLine: (String) -> Void
     private let queue = DispatchQueue(label: "app.fast.tcp.server.queue")
     private var listener: NWListener?
+    private var activeConns = 0
 
     private final class ConnCtx {
         let conn: NWConnection
         var buf = Data()
+        var authed = false
+        var closed = false
         init(conn: NWConnection) { self.conn = conn }
     }
 
@@ -536,12 +635,17 @@ final class FastCommandTCPServer {
             tcp.keepaliveIdle = 5
             tcp.keepaliveInterval = 5
             tcp.noDelay = true
-            let params = NWParameters(tls: nil, tcp: tcp)
-            params.allowLocalEndpointReuse = true
+            let params = LoopbackSecurity.loopbackParams(tcpOptions: tcp)
             let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
             listener = l
             l.newConnectionHandler = { [weak self] conn in
-                self?.accept(conn)
+                guard let self = self else { conn.cancel(); return }
+                guard LoopbackSecurity.isLoopbackConnection(conn), self.activeConns < 16 else {
+                    conn.cancel()
+                    return
+                }
+                self.activeConns += 1
+                self.accept(conn)
             }
             l.stateUpdateHandler = { _ in }
             l.start(queue: queue)
@@ -555,6 +659,14 @@ final class FastCommandTCPServer {
         listener = nil
     }
 
+    private func closeCtx(_ ctx: ConnCtx) {
+        if !ctx.closed {
+            ctx.closed = true
+            activeConns = max(0, activeConns - 1)
+            ctx.conn.cancel()
+        }
+    }
+
     private func accept(_ conn: NWConnection) {
         let ctx = ConnCtx(conn: conn)
         conn.start(queue: queue)
@@ -563,21 +675,31 @@ final class FastCommandTCPServer {
 
     private func receiveLoop(_ ctx: ConnCtx) {
         ctx.conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-            guard let self = self else { return }
+            guard let self = self, !ctx.closed else { return }
             if let d = data, !d.isEmpty {
                 ctx.buf.append(d)
+                if ctx.buf.count > 65536 { self.closeCtx(ctx); return }
                 while let idx = ctx.buf.firstIndex(of: 0x0A) {
                     let lineData = ctx.buf.subdata(in: 0..<idx)
                     ctx.buf = ctx.buf.subdata(in: (idx + 1)..<ctx.buf.count)
-                    if let line = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty {
-                        if !line.hasPrefix("__PING") {
-                            self.onLine(line)
+                    if idx > 2048 { self.closeCtx(ctx); return }
+                    guard let line = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty else { continue }
+                    if !ctx.authed {
+                        // 第一条有效数据必须是 AUTH 握手行，否则直接断开，绝不执行任何指令
+                        guard line == "AUTH " + LoopbackSecurity.token else {
+                            self.closeCtx(ctx)
+                            return
                         }
+                        ctx.authed = true
+                        continue
+                    }
+                    if !line.hasPrefix("__PING") {
+                        self.onLine(line)
                     }
                 }
             }
             if isComplete || error != nil {
-                ctx.conn.cancel()
+                self.closeCtx(ctx)
                 return
             }
             self.receiveLoop(ctx)
@@ -616,6 +738,8 @@ final class FastCommandTCPClient {
             guard let self = self else { return }
             switch st {
             case .ready:
+                // 先发送鉴权握手行，TCP 有序字节流保证服务端在任何指令前先完成鉴权
+                c.send(content: Data(("AUTH " + LoopbackSecurity.token + "\n").utf8), completion: .contentProcessed { _ in })
                 self.ready = true
             case .failed, .cancelled:
                 self.ready = false

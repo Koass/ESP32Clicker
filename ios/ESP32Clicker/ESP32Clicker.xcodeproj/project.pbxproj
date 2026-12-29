@@ -10,7 +10,6 @@
 		A10000060000000000000001 /* ESP32ClickerApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000001 /* ESP32ClickerApp.swift */; };
 		A10000060000000000000002 /* BLEController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000002 /* BLEController.swift */; };
 		A10000060000000000000003 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000003 /* ContentView.swift */; };
-		A10000060000000000000004 /* OCRClicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000006 /* OCRClicker.swift */; };
 		A10000060000000000000005 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000007 /* Assets.xcassets */; };
 
 		B20000060000000000000001 /* SampleHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000020000000000000001 /* SampleHandler.swift */; };
@@ -49,7 +48,6 @@
 		A10000020000000000000002 /* BLEController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BLEController.swift; sourceTree = "<group>"; };
 		A10000020000000000000003 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		A10000020000000000000004 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
-		A10000020000000000000006 /* OCRClicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OCRClicker.swift; sourceTree = "<group>"; };
 		A10000020000000000000007 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A10000020000000000000005 /* ESP32Clicker.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ESP32Clicker.app; sourceTree = BUILT_PRODUCTS_DIR; };
 
@@ -94,7 +92,6 @@
 				A10000020000000000000001 /* ESP32ClickerApp.swift */,
 				A10000020000000000000002 /* BLEController.swift */,
 				A10000020000000000000003 /* ContentView.swift */,
-				A10000020000000000000006 /* OCRClicker.swift */,
 				A10000020000000000000004 /* Info.plist */,
 				A10000020000000000000007 /* Assets.xcassets */,
 				B20000020000000000000004 /* LiveOCRShared.swift */,
@@ -230,7 +227,6 @@
 				A10000060000000000000001 /* ESP32ClickerApp.swift in Sources */,
 				A10000060000000000000002 /* BLEController.swift in Sources */,
 				A10000060000000000000003 /* ContentView.swift in Sources */,
-				A10000060000000000000004 /* OCRClicker.swift in Sources */,
 				B20000060000000000000003 /* LiveOCRShared.swift in Sources */,
 				B20000060000000000000004 /* LiveScreenOCRView.swift in Sources */,
 			);
