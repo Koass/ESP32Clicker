@@ -41,7 +41,6 @@
 #include <NimBLEHIDDevice.h>
 
 #define DEVICE_NAME   "ESP32-Mouse"
-#define NUS_PAIR_PIN 638492
 // 刷固件时由刷机脚本替换的固定长度随机名槽（10 个字符 + 结尾 NUL），不依赖 NVS，重启保持不变
 static char g_bakedBleName[12] = "Mouse-XHBU";
 #define BOOT_PIN      9
@@ -835,8 +834,8 @@ class ServerCallbacks : public NimBLEServerCallbacks {
 
 class RxCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* pCharacteristic, NimBLEConnInfo& connInfo) override {
-    // 栈已强制 WRITE_ENC|WRITE_AUTHEN，这里再兜底：未加密/未绑定/未认证一律丢弃
-    if (!connInfo.isEncrypted() || !connInfo.isBonded() || !connInfo.isAuthenticated()) {
+    // 免 PIN 的 Just Works 配对同样生成加密链路：兜底要求已加密且已绑定即可
+    if (!connInfo.isEncrypted() || !connInfo.isBonded()) {
       return;
     }
     NimBLEAttValue val = pCharacteristic->getValue();
@@ -898,7 +897,7 @@ void setup() {
   delay(200);
   pinMode(BOOT_PIN, INPUT_PULLUP);
 
-  Serial.println("=== ESP32-C3 HID Clicker v2.6.3 启动（PIN认证配对+非阻塞队列安全版） ===");
+  Serial.println("=== ESP32-C3 HID Clicker v2.6.4 启动（免PIN自动配对，非阻塞队列安全版） ===");
 
   // 若镜像已被刷机脚本写入随机名则用随机名，否则回退默认名
   String baked = String(g_bakedBleName);
@@ -907,10 +906,9 @@ void setup() {
   } else {
     NimBLEDevice::init(DEVICE_NAME);
   }
-  // 安全加固：启用 PIN 输入的 MITM 认证配对（LE Secure Connections），拒绝 Just Works 静默配对
-  NimBLEDevice::setSecurityAuth(true, true, true);
-  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
-  NimBLEDevice::setSecurityPasskey(NUS_PAIR_PIN);
+  // 免 PIN 配对（Just Works 绑定 + SC 加密），不弹密码输入框，自动配对自动连接
+  NimBLEDevice::setSecurityAuth(true, false, true);
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
 
   NimBLEServer* pServer = NimBLEDevice::createServer();
   pServer->setCallbacks(new ServerCallbacks(), true);
@@ -925,9 +923,9 @@ void setup() {
   g_inputAbsMouse = hid->getInputReport(2); // 绝对鼠标：5 字节负载
 
   NimBLEService* nusService = pServer->createService(NUS_SERVICE_UUID);
-  // NUS RX：必须加密 + MITM 认证（配对 PIN）才能写入；TX：加密链路上才允许订阅/读取回执
+  // NUS RX：要求加密链路（免 PIN 配对一次后即加密，无需 PIN 也无需 MITM）；TX：加密回执
   NimBLECharacteristic* nusRx = nusService->createCharacteristic(
-      NUS_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN);
+      NUS_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC);
   nusRx->setCallbacks(new RxCallbacks());
   g_nusTx = nusService->createCharacteristic(NUS_TX_UUID, NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ_ENC);
 

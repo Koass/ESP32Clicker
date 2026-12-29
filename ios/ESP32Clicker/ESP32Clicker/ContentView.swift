@@ -456,12 +456,6 @@ struct HomeMergedView: View {
             }
             Toggle("后台保活（切 App 持续点击）", isOn: Binding(get: { hub.keepAliveEnabled }, set: { hub.setKeepAlive($0) })).font(.caption)
             Toggle("按音量-键紧急停止脚本", isOn: Binding(get: { hub.volumeStopEnabled }, set: { hub.setVolumeStop($0) })).font(.caption)
-            HStack(spacing: 8) {
-                Text("安全配对 PIN：").font(.caption2).foregroundColor(.secondary)
-                Text("638492").font(.system(size: 15, weight: .bold, design: .monospaced)).foregroundColor(.blue)
-                Button("复制 PIN") { hub.copyToClipboard("638492") }.font(.caption2).buttonStyle(.bordered)
-            }
-            Text("首次升级 PIN 安全配对：若蓝牙提示需配对码请输入上方 PIN；连不上时去系统蓝牙忽略 Mouse-XHBU 后重连一次（配一次永久有效）").font(.caption2).foregroundColor(.orange).lineLimit(3)
             if hub.volumeStopEnabled {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("按音量-立即停全部点击（后台切 App 也有效）；音量会自动调回原值方便下次再按").font(.caption2).foregroundColor(.secondary)

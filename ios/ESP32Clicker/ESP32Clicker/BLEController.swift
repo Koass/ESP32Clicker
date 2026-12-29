@@ -162,10 +162,10 @@ final class BLEController: NSObject, ObservableObject {
         appendLog("连接设备：\(peripheral.name ?? "未知")")
         centralManager.connect(peripheral, options: nil)
 
-        // 25 秒连接/验证看门狗：给足 PIN 输入时间，超时未就绪 NUS 通道则清理并继续找真鼠标（防假设备 DoS 卡死）
+        // 25 秒连接/验证看门狗：超时未就绪 NUS 控制通道则清理并继续找真鼠标（防假设备 DoS 卡死）
         let wd = DispatchWorkItem { [weak self] in
             guard let self = self, !self.isChannelReady else { return }
-            self.appendLog("连接后 25s 未建立 NUS 控制通道（可能非本固件设备或需 PIN 配对），清理并重新搜索")
+            self.appendLog("连接后 25s 未建立 NUS 控制通道（可能非本固件设备），清理并重新搜索")
             let targetOpt = self.connectedPeripheral ?? self.autoReconnectPeripheral
             if let target = targetOpt {
                 self.sessionFailedPeripherals.insert(target.identifier)
@@ -621,7 +621,7 @@ extension BLEController: CBCentralManagerDelegate {
         connectedPeripheral = peripheral
         peripheral.delegate = self
         // 注意：此处不保存 savedPeripheralKey！等收到真实固件 PONG 回执验证后再保存 UUID
-        statusText = "已连接，正在初始化控制通道（如需配对请输入 PIN）..."
+        statusText = "已连接，正在初始化控制通道..."
         appendLog("BLE 链路已连接，发现 NUS 串口服务...")
         peripheral.discoverServices([nusServiceUUID])
     }
@@ -635,7 +635,7 @@ extension BLEController: CBCentralManagerDelegate {
         if desc.lowercased().contains("pairing") || desc.contains("配对") || desc.contains("authentication") {
             pairingErrorHint = true
             UserDefaults.standard.removeObject(forKey: savedPeripheralKey)
-            statusText = "需安全配对：系统蓝牙忽略旧设备后重连，或配对弹窗输入 PIN 638492"
+            statusText = "蓝牙配对异常：可在系统蓝牙忽略此设备后重连配对"
         }
         if wasProbing && !manualDisconnect {
             sessionFailedPeripherals.insert(peripheral.identifier)
