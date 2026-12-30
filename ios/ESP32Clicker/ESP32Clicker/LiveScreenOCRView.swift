@@ -125,13 +125,21 @@ final class LiveOCRSyncHub: ObservableObject {
         config.burstBeforeLive = false
         config.blockKeywordsText = ""
 
-        // 2) 只加载触发词与目标词文字
+        // 2) 只加载触发词与目标词文字（默认目标词包含「确认」）
         config.triggerWordsText = "刷新"
-        config.targetWordsText = "立即支付"
+        config.targetWordsText = "立即支付, 确认"
         if let wdata = UserDefaults.standard.data(forKey: wordsLastKey),
            let w = try? JSONDecoder().decode(SavedWordPair.self, from: wdata) {
             config.triggerWordsText = w.triggers
             config.targetWordsText = w.targets
+        }
+        // 一次性给已有用户的目标词补上「确认」（保留用户原有目标词；若用户故意清空目标词则尊重留空）
+        if !UserDefaults.standard.bool(forKey: "targetWordsConfirmAddedV1") {
+            let rawT = config.targetWordsText ?? ""
+            if !rawT.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                _ = ensureTargetWord("确认")
+            }
+            UserDefaults.standard.set(true, forKey: "targetWordsConfirmAddedV1")
         }
         if let ldata = UserDefaults.standard.data(forKey: wordsListKey),
            let arr = try? JSONDecoder().decode([SavedWordPair].self, from: ldata) {
@@ -176,6 +184,22 @@ final class LiveOCRSyncHub: ObservableObject {
         } else if !savedParamPresets.contains(where: { $0.name == "ipad" }) {
             savedParamPresets.insert(SavedParamPreset(params: ClickParamsOnly.iPadDefault, name: "ipad"), at: 0)
             persistParamPresetsList()
+        }
+        // iPad 触发词坐标默认改为 (50,58)：更新已种入的 ipad 方案，并同步 iPad 本机未改过默认 Y62 的当前触发坐标
+        if !UserDefaults.standard.bool(forKey: "ipadPresetTrig50x58MigratedV1") {
+            if let idx = savedParamPresets.firstIndex(where: { $0.name == "ipad" }) {
+                savedParamPresets[idx].params.triggerX = 50
+                savedParamPresets[idx].params.triggerY = 58
+                persistParamPresetsList()
+            }
+            if DeviceModelHelper.isIPad && config.effectiveTriggerX == 50 && config.effectiveTriggerY == 62 {
+                config.triggerX = 50
+                config.triggerY = 58
+                if let d = try? JSONEncoder().encode(currentClickParamsSnapshot()) {
+                    UserDefaults.standard.set(d, forKey: paramsOnlyKey)
+                }
+            }
+            UserDefaults.standard.set(true, forKey: "ipadPresetTrig50x58MigratedV1")
         }
         // 启动自动识别设备型号：iPad / iPhone13 且各自开关开启时自动套用对应参数（绝不自动开始点击）
         applyAutoPresetForCurrentDevice(isStartup: true)
@@ -721,7 +745,31 @@ final class LiveOCRSyncHub: ObservableObject {
         if let d = try? JSONEncoder().encode(currentClickParamsSnapshot()) {
             UserDefaults.standard.set(d, forKey: paramsOnlyKey)
         }
+        // iphone13 / ipad 两套方案目标词都确保包含「确认」（不删用户其它目标词，不改触发词）
+        _ = ensureTargetWord("确认")
         NotificationCenter.default.post(name: Notification.Name("LiveOCRPresetAutoApplied"), object: nil)
+    }
+
+    // 若目标词列表里还没有指定词则追加（如「确认」），并同步持久化当前文字组合（不写触发词、不插入历史组合列表）
+    @discardableResult
+    func ensureTargetWord(_ word: String) -> String {
+        let w = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !w.isEmpty else { return config.targetWordsText ?? "" }
+        let currentRaw = config.targetWordsText ?? ""
+        let list = LiveOCRConfig.splitWords(currentRaw)
+        if list.contains(w) { return currentRaw }
+        let newRaw: String
+        if list.isEmpty {
+            newRaw = w
+        } else {
+            newRaw = currentRaw.trimmingCharacters(in: .whitespacesAndNewlines) + ", " + w
+        }
+        config.targetWordsText = newRaw
+        let pair = SavedWordPair(triggers: config.triggerWordsText ?? "刷新", targets: newRaw)
+        if let d = try? JSONEncoder().encode(pair) {
+            UserDefaults.standard.set(d, forKey: wordsLastKey)
+        }
+        return newRaw
     }
 
     private func applyAutoPresetForCurrentDevice(isStartup: Bool) {

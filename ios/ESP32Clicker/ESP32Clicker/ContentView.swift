@@ -32,7 +32,7 @@ struct HomeMergedView: View {
 
     // 触发词与目标词文字（只属于「保存文字 / 读取文字」）
     @State private var trigText: String = "刷新"
-    @State private var targetText: String = "立即支付"
+    @State private var targetText: String = "立即支付, 确认"
     @State private var showWordsList = false
     @State private var showParamsList = false
     @State private var presetNameText: String = "iphone13"
@@ -391,7 +391,7 @@ struct HomeMergedView: View {
         .onAppear {
             hub.attachBLE(ble)
             trigText = hub.config.triggerWordsText ?? "刷新"
-            targetText = hub.config.targetWordsText ?? "立即支付"
+            targetText = hub.config.targetWordsText ?? "立即支付, 确认"
             syncTextFieldsFromConfig()
             if !didInitDefaultTargetTime {
                 didInitDefaultTargetTime = true
@@ -403,6 +403,7 @@ struct HomeMergedView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("LiveOCRPresetAutoApplied"))) { _ in
             // 仅在自动套用方案真正发生时同步一次输入框，绝不监听 config 每次变动覆盖用户打字
             self.syncTextFieldsFromConfig()
+            self.targetText = self.hub.config.targetWordsText ?? self.targetText
         }
     }
 
@@ -555,6 +556,10 @@ struct HomeMergedView: View {
                                 Button(action: {
                                     self.presetNameText = item.name ?? ""
                                     self.applyParams(item.params)
+                                    if let nm = item.name, nm == "ipad" || nm == "iphone13" {
+                                        self.targetText = self.hub.ensureTargetWord("确认")
+                                        self.hub.pushNow()
+                                    }
                                     hub.paramSavedNote = "已一键读取参数方案「" + (item.name ?? item.savedAt) + "」"
                                 }) {
                                     HStack(spacing: 4) {
@@ -583,7 +588,7 @@ struct HomeMergedView: View {
                     Text("— 触发词独立参数（有触发词时生效）—").font(.caption2).foregroundColor(.orange)
                     Group {
                         paramRow("触发词坐标 X", $trigXText, unit: "%", hint: "50")
-                        paramRow("触发词坐标 Y", $trigYText, unit: "%", hint: "62")
+                        paramRow("触发词坐标 Y", $trigYText, unit: "%", hint: DeviceModelHelper.isIPad ? "58" : "62")
                         paramRow("触发词连点数", $trigTimesText, unit: "下", hint: "4", isDecimal: false)
                         paramRow("触发词单下间隔", $trigIvMsText, unit: "ms", hint: "100", isDecimal: false)
                         paramRow("触发词两次最小间隔", $trigGapText, unit: "秒", hint: "0")

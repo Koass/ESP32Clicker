@@ -155,7 +155,7 @@ struct LiveOCRConfig: Codable {
     }
 
     var targetWordList: [String] {
-        let t = (targetWordsText ?? "立即支付")
+        let t = (targetWordsText ?? "立即支付, 确认")
         return LiveOCRConfig.splitWords(t)
     }
 
@@ -901,7 +901,7 @@ extension ClickParamsOnly {
     static var iPadDefault: ClickParamsOnly {
         return ClickParamsOnly(
             preAX: 90, preAY: 96, preAIntervalMs: 120, preACount: 35,
-            triggerX: 50, triggerY: 62, actionX: 90, actionY: 96,
+            triggerX: 50, triggerY: 58, actionX: 90, actionY: 96,
             globalClickGapSec: 0, intervalSec: 0.2,
             clickIntervalMs: 200, clickTimes: 2, tapTrigger: true,
             trigClickTimes: 4, trigClickIntervalMs: 100, trigGapSec: 0, trigIntervalSec: 0.2
