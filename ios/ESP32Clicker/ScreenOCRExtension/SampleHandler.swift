@@ -1,5 +1,6 @@
 import Foundation
 import ReplayKit
+import Accelerate
 import CoreImage
 import CoreGraphics
 import CoreVideo
@@ -34,7 +35,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var frameSafeParallelWait: Bool = false   // 仅在 frameLock 内读写，供 ReplayKit 回调线程安全读取
     private var frameSafeTriggerBurstEnd: TimeInterval = 0 // 仅在 frameLock 内读写
 
-    // 去掉 CIContext：在 50MB 扩展红线里省掉 GPU/色彩空间缓存占用，Vision 直接读 CVPixelBuffer
+    // 去掉 CIContext：改用纯 CPU SIMD vImage 缩放 + 固定复用小 CVPixelBuffer，避免 GPU/色彩空间脏内存占用
     private let fastCmdClient = FastCommandTCPClient(port: 18767)
     private var httpServer: LoopbackHTTPServer?
     private var mainBridgeOK = false
@@ -44,12 +45,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var lastStatusCacheTime: TimeInterval = 0
     private var frameCounter = 0
     private var didLogFirstOCR = false
+    private var lastMemTraceTime: TimeInterval = 0
+    private var scaledPixelBuffer: CVPixelBuffer? = nil
+    private var scaledW: Int = 0
+    private var scaledH: Int = 0
     private lazy var ocrRequest: VNRecognizeTextRequest = {
         let r = VNRecognizeTextRequest()
-        // 轻量化 OCR：扩展内存上限约 50MB（ReplayKit 自身先占 20-25MB），accurate + 繁简英 + 语言纠错模型极易瞬间超内存被系统 jetsam 杀掉
-        r.recognitionLevel = .fast
+        // 恢复中文可靠的 accurate 精度（fast 对中文小字识别极差）；仅保留简体+英文（去掉繁体模型减占用）
+        r.recognitionLevel = .accurate
         r.recognitionLanguages = ["zh-Hans", "en-US"]
-        r.usesLanguageCorrection = false
+        r.usesLanguageCorrection = true
         r.minimumTextHeight = 0.008
         return r
     }()
@@ -291,28 +296,83 @@ final class SampleHandler: RPBroadcastSampleHandler {
             let srcH = CVPixelBufferGetHeight(pixelBuffer)
             guard srcW > 0, srcH > 0 else { resetBusy(); return }
 
-            // 零拷贝直传 CVPixelBuffer 给 Vision（ARC 自动保活该帧至闭包结束），省去 CIImage/CGImage 分配
+            // 纯 CPU vImage 缩放到固定宽度 640（与原好用版本一致的字号尺度），复用同一块小 CVPixelBuffer（约 3.5MB）
+            let scale = 640.0 / Double(srcW)
+            let targetW = 640
+            let targetH = max(1, Int((Double(srcH) * scale).rounded()))
+            guard ensureScaledPixelBuffer(width: targetW, height: targetH), let dstPB = scaledPixelBuffer else {
+                resetBusy()
+                return
+            }
+
+            CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+            CVPixelBufferLockBaseAddress(dstPB, [])
+            var srcBuf = vImage_Buffer(
+                data: CVPixelBufferGetBaseAddress(pixelBuffer),
+                height: vImagePixelCount(srcH),
+                width: vImagePixelCount(srcW),
+                rowBytes: CVPixelBufferGetBytesPerRow(pixelBuffer)
+            )
+            var dstBuf = vImage_Buffer(
+                data: CVPixelBufferGetBaseAddress(dstPB),
+                height: vImagePixelCount(targetH),
+                width: vImagePixelCount(targetW),
+                rowBytes: CVPixelBufferGetBytesPerRow(dstPB)
+            )
+            let vErr = vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags))
+            CVPixelBufferUnlockBaseAddress(dstPB, [])
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
+
+            if vErr != kvImageNoError {
+                ExtTrace.log("vImage 缩放失败 err=\(vErr)")
+                resetBusy()
+                return
+            }
+
             frameLock.lock()
             frameCounter += 1
             let fc = frameCounter
             frameLock.unlock()
             if fc == 1 {
-                ExtTrace.log("收到第 1 帧视频 \(srcW)x\(srcH)，投递 OCR 队列")
+                ExtTrace.log("第 1 帧已 vImage 缩放到 \(targetW)x\(targetH)，投递 OCR")
             }
+            // isProcessingFrame 在本轮 OCR 结束前保持 true，因此 ocrQueue 上复用 dstPB 绝无并发写冲突
             ocrQueue.async { [weak self] in
-                self?.runOCR(pixelBuffer: pixelBuffer, grabUptime: grabUptime, srcW: srcW, srcH: srcH)
+                self?.runOCR(scaledPB: dstPB, grabUptime: grabUptime, targetW: targetW, targetH: targetH)
             }
         }
     }
 
-    private func runOCR(pixelBuffer: CVPixelBuffer, grabUptime: TimeInterval, srcW: Int, srcH: Int) {
+    private func ensureScaledPixelBuffer(width: Int, height: Int) -> Bool {
+        if let pb = scaledPixelBuffer, scaledW == width, scaledH == height {
+            return true
+        }
+        scaledPixelBuffer = nil
+        var pb: CVPixelBuffer?
+        let attrs: [String: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+        ]
+        let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb)
+        guard status == kCVReturnSuccess, let created = pb else {
+            ExtTrace.log("创建缩放小像素缓冲失败 status=\(status)")
+            return false
+        }
+        scaledPixelBuffer = created
+        scaledW = width
+        scaledH = height
+        ExtTrace.log("已创建复用缩放缓冲 \(width)x\(height)")
+        return true
+    }
+
+    private func runOCR(scaledPB: CVPixelBuffer, grabUptime: TimeInterval, targetW: Int, targetH: Int) {
         defer { syncFrameFlagsToMainLock(); refreshStatusCache(force: false); resetBusy() }
         autoreleasepool {
-            _runOCR(pixelBuffer: pixelBuffer, nowTs: Date().timeIntervalSince1970, grabUptime: grabUptime, srcW: srcW, srcH: srcH)
+            _runOCR(scaledPB: scaledPB, nowTs: Date().timeIntervalSince1970, grabUptime: grabUptime, targetW: targetW, targetH: targetH)
         }
     }
 
-    private func _runOCR(pixelBuffer: CVPixelBuffer, nowTs: TimeInterval, grabUptime: TimeInterval, srcW: Int, srcH: Int) {
+    private func _runOCR(scaledPB: CVPixelBuffer, nowTs: TimeInterval, grabUptime: TimeInterval, targetW: Int, targetH: Int) {
         let currentConfig = config
         let earlyNowMs = nowTs * 1000.0
         status.autoClickEffective = currentConfig.autoClick
@@ -342,11 +402,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         let request = ocrRequest // 复用配置好的 VNRecognizeTextRequest，减少每帧分配与发热
 
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
+        let handler = VNImageRequestHandler(cvPixelBuffer: scaledPB, orientation: .up, options: [:])
         let ocrStartUptime = ProcessInfo.processInfo.systemUptime
         if !didLogFirstOCR {
             didLogFirstOCR = true
-            ExtTrace.log("开始首次 OCR perform（尺寸 \(srcW)x\(srcH)）")
+            ExtTrace.log("开始首次 accurate OCR（缩放尺寸 \(targetW)x\(targetH)）")
         }
         do {
             try handler.perform([request])
@@ -371,6 +431,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
 
         status.ocrFrames += 1
+        if nowTs - lastMemTraceTime >= 10.0 {
+            lastMemTraceTime = nowTs
+            ExtTrace.log(String(format: "OCR 运行中：已完成 %ld 帧识别，本帧 %ld 词，耗时 %.0fms", status.ocrFrames, items.count, ocrComputeMs))
+        }
         status.autoClickEffective = currentConfig.autoClick
         status.keywordsEffective = currentConfig.keywordsText
         status.bleDetail = bridgeDetailText

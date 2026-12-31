@@ -754,6 +754,8 @@ struct HomeMergedView: View {
                     Text(hub.lastSwitchLatencyText).font(.caption).foregroundColor(.orange)
                 }
                 Text("蓝牙回执：" + ble.lastReply).font(.caption2).foregroundColor(.purple)
+                Text("最近识别文字：" + (hub.statusObj.lastRecognized.isEmpty ? "暂无（确认抓屏已开且当前屏幕有清晰文字）" : hub.statusObj.lastRecognized.prefix(10).joined(separator: " ｜ ")))
+                    .font(.caption2).foregroundColor(.secondary).lineLimit(3)
                 Text(hub.statusObj.lastHit).font(.caption)
                 Text(hub.statusObj.lastAction).font(.caption).foregroundColor(.blue)
                 Text(statusFootLine).font(.caption2).foregroundColor(.secondary)
