@@ -948,8 +948,7 @@ void setup() {
   pAdv->start();
 
   g_rxBuffer.reserve(256);
-  Serial.printf("广播已开启：固定蓝牙名 %s（主包 %uB ok=%d，扫描响应 %uB ok=%d）
-", g_bakedBleName, (unsigned)advData.getPayload().size(), advSetOk ? 1 : 0, (unsigned)scanData.getPayload().size(), scanSetOk ? 1 : 0);
+  Serial.printf("广播已开启：固定蓝牙名 %s（主包 %uB ok=%d，扫描响应 %uB ok=%d）\n", g_bakedBleName, (unsigned)advData.getPayload().size(), advSetOk ? 1 : 0, (unsigned)scanData.getPayload().size(), scanSetOk ? 1 : 0);
   Serial.println("新功能指令：ABSEQ / ATABSEQ / DUAL / ATDUAL / TAPAT / TIME / NOW / AT / CLEARBONDS");
 }
 
