@@ -57,7 +57,7 @@ ESP32-C3 固件（v2.6.7 广播名溢出修复+刷机随机名）：NimBLE HID �
 
 ### 2. 抓屏状态、后台保活与紧急停止
 - 显示抓屏运行状态、`后台保活` 开关、`按音量-键紧急停止脚本`（**默认开启**；按音量- 停掉全部脚本，冷启动只挂监听不静默改系统音量）。
-- **扩展内存瘦身与诊断（2.7.9）**：ReplayKit 扩展约 50MB 硬内存上限（ReplayKit 自身先占 20-25MB），原 `accurate` + 繁简英 + 语言纠错模型及 `CIContext/CGImage` 分配易触发 jetsam 秒杀（系统报 `broadcastInvalidSession`「尝试开始无效的直播会话」）。现改为 `.fast` 识别 + 关闭语言纠错 + `zh-Hans/en-US` + 零拷贝 `CVPixelBuffer` 直传 Vision；并加入 `ExtTrace` 黑匣子回传（扩展各生死节点与 `phys_footprint` 内存 MB 数经带鉴权的回环 `POST /trace` 上报主 App），首页第 2 区「扩展诊断日志」可展开查看和一键复制。
+- **扩展内存瘦身与诊断（2.7.9）**：ReplayKit 扩展约 50MB 硬内存上限（ReplayKit 自身先占 20-25MB），原 `accurate` + 繁简英 + 语言纠错模型及 `CIContext/CGImage` 分配易触发 jetsam 秒杀（系统报 `broadcastInvalidSession`「尝试开始无效的直播会话」）。首版改为 `.fast` 后因 fast 对中文小字识别差导致识屏失效；2.7.10 恢复 `.accurate` 中文识别（保留 `zh-Hans/en-US` 去掉繁体模型）并改用纯 CPU `vImageScale` 缩放到固定复用的 640px 小 `CVPixelBuffer`（不用 `CIContext`/`CGImage`、不占用 ReplayKit 原帧池），首页新增「最近识别文字」显示与每 10 秒内存/帧数上报；并加入 `ExtTrace` 黑匣子回传（扩展各生死节点与 `phys_footprint` 内存 MB 数经带鉴权的回环 `POST /trace` 上报主 App），首页第 2 区「扩展诊断日志」可展开查看和一键复制。
 - 抓屏入口在页面顶部自定义大标题「点击助手」右侧的醒目蓝钮（62×52，位于普通视图层级，修复 iOS 17.2.1 放在导航栏 ToolbarItem 时报「尝试开始无效的直播会话」的问题）；`preferredExtension` 改为动态读取 `PlugIns/*.appex/Info.plist` 中实际签名后的扩展 Bundle ID（兼容 Sideloadly 改写扩展 ID），找不到则不写死并提示连同扩展签名。
 
 ### 3. 触发词与目标词
