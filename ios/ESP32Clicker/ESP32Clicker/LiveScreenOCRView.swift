@@ -78,6 +78,7 @@ final class LiveOCRSyncHub: ObservableObject {
     @Published var bridgeOnline: Bool = false
     @Published var syncNote: String = "开启实时屏幕直播后，配置会自动同步给后台扩展"
     @Published var manualSyncResult: String = ""
+    @Published var extensionTraceLogs: [String] = []
     @Published var lastSwitchLatencyText: String = ""
     @Published var phoneModelInfoText: String = ""
     @Published var phoneAutoPresetNote: String = ""
@@ -284,11 +285,19 @@ final class LiveOCRSyncHub: ObservableObject {
             return self.calibratedNowEpochMs()
         }
         if cmdServer == nil {
-            let srv = LoopbackCommandServer { [weak self] cmd in
+            let srv = LoopbackCommandServer(onCommand: { [weak self] cmd in
                 DispatchQueue.main.async {
                     self?.handleIncomingLoopbackCommand(cmd)
                 }
-            }
+            }, onTrace: { [weak self] line in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.extensionTraceLogs.append(line)
+                    if self.extensionTraceLogs.count > 60 {
+                        self.extensionTraceLogs.removeFirst(self.extensionTraceLogs.count - 60)
+                    }
+                }
+            })
             srv.start()
             cmdServer = srv
         }

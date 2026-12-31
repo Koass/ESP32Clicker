@@ -29,6 +29,7 @@ struct HomeMergedView: View {
     @State private var countAutoFire: Bool = true
     @State private var pendingDeletePreset: SavedParamPreset? = nil
     @State private var showDeletePresetConfirm = false
+    @State private var traceExpanded = false
 
     // 触发词与目标词文字（只属于「保存文字 / 读取文字」）
     @State private var trigText: String = "刷新"
@@ -495,6 +496,19 @@ struct HomeMergedView: View {
             if SystemBroadcastPickerBox.embeddedExtensionBundleId() == nil {
                 Text("未检测到内嵌抓屏扩展 ScreenOCRExtension：请用 Sideloadly 签名时勾选/一起签入扩展，否则系统抓屏会提示无效会话。").font(.caption2).foregroundColor(.red).lineLimit(3)
             }
+            DisclosureGroup("扩展诊断日志（抓屏秒退时展开看最后几条）", isExpanded: $traceExpanded) {
+                if hub.extensionTraceLogs.isEmpty {
+                    Text("暂无扩展回传日志：若开了抓屏仍为空，说明扩展进程连初始化都没跑起来。").font(.caption2).foregroundColor(.secondary)
+                } else {
+                    ForEach(Array(hub.extensionTraceLogs.suffix(15).enumerated()), id: \.offset) { item in
+                        Text(item.element).font(.system(size: 10, design: .monospaced)).foregroundColor(.primary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                HStack(spacing: 10) {
+                    Button("复制诊断日志") { hub.copyToClipboard(hub.extensionTraceLogs.joined(separator: "\n")) }.font(.caption).buttonStyle(.bordered)
+                    Button("清空") { hub.extensionTraceLogs.removeAll() }.font(.caption).buttonStyle(.bordered)
+                }
+            }.font(.caption)
             Toggle("后台保活（切 App 持续点击）", isOn: Binding(get: { hub.keepAliveEnabled }, set: { hub.setKeepAlive($0) })).font(.caption)
             Toggle("按音量-键紧急停止脚本", isOn: Binding(get: { hub.volumeStopEnabled }, set: { hub.setVolumeStop($0) })).font(.caption)
             if hub.volumeStopEnabled {

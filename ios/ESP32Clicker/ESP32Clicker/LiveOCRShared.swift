@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Network
 import UIKit
 import CryptoKit
@@ -248,6 +249,29 @@ struct LiveOCRStatus: Codable {
 
 // MARK: - 扩展端微型回环 HTTP 服务（127.0.0.1:18765，不依赖 App Groups）
 
+// 扩展启动黑匣子诊断：通过带鉴权的回环 HTTP 把扩展各生死节点与实时物理内存 MB 发给主 App 显示
+// 即使随后扩展被 jetsam 杀掉，主 App 里也已经落好了死亡前最后一步的记录。
+enum ExtTrace {
+    static func footprintMB() -> Int {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<integer_t>.stride)
+        let kr: kern_return_t = withUnsafeMutablePointer(to: &info) { infoPtr in
+            infoPtr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return -1 }
+        return Int(info.phys_footprint / (1024 * 1024))
+    }
+
+    static func log(_ msg: String) {
+        let clean = msg.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+        let line = String(format: "%.2fs [内存%ldMB] %@", ProcessInfo.processInfo.systemUptime.truncatingRemainder(dividingBy: 10000.0), footprintMB(), clean)
+        guard let data = line.data(using: .utf8), data.count < 1500 else { return }
+        LoopbackHTTPClient.request(method: "POST", port: 18766, path: "/trace", body: data) { _ in }
+    }
+}
+
 final class LoopbackHTTPServer {
     private var listener: NWListener?
     private var activeConns = 0
@@ -276,10 +300,20 @@ final class LoopbackHTTPServer {
                 self.activeConns += 1
                 self.handleConnection(conn)
             }
-            l.stateUpdateHandler = { _ in }
+            l.stateUpdateHandler = { st in
+                switch st {
+                case .ready:
+                    ExtTrace.log("18765 回环监听 ready")
+                case .failed(let err):
+                    ExtTrace.log("18765 回环监听失败: \(err.localizedDescription)")
+                default:
+                    break
+                }
+            }
             l.start(queue: queue)
             listener = l
         } catch {
+            ExtTrace.log("NWListener 创建抛出异常")
             listener = nil
         }
     }
@@ -476,9 +510,11 @@ final class LoopbackCommandServer {
     private var activeConns = 0
     private let queue = DispatchQueue(label: "app.cmd.server.queue")
     private let onCommand: (String) -> Void
+    private let onTrace: ((String) -> Void)?
 
-    init(onCommand: @escaping (String) -> Void) {
+    init(onCommand: @escaping (String) -> Void, onTrace: ((String) -> Void)? = nil) {
         self.onCommand = onCommand
+        self.onTrace = onTrace
     }
 
     func start() {
@@ -549,6 +585,17 @@ final class LoopbackCommandServer {
                     let avail = max(0, buf.count - bodyStart)
                     let bodyData = clen > 0 ? buf.subdata(in: bodyStart..<(bodyStart + min(clen, avail))) : Data()
                     if first.hasPrefix("POST") {
+                        // 抓屏扩展诊断回传通道（只接受白名单 /trace 路径与纯文本记录，绝不作为蓝牙命令执行）
+                        if first.range(of: #"POST\s+/trace(?:\s|\?)"#, options: .regularExpression) != nil {
+                            let txt = (String(data: bodyData, encoding: .utf8) ?? "")
+                                .replacingOccurrences(of: "\r", with: " ")
+                                .replacingOccurrences(of: "\n", with: " ")
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            let clipped = String(txt.prefix(300))
+                            if !clipped.isEmpty { self.onTrace?(clipped) }
+                            self.reply(conn, "OK")
+                            return
+                        }
                         let cmd = String(data: bodyData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         // 严格拒绝内嵌换行/回车/控制字符，杜绝 "TAPAT 1 1\nCLEARBONDS" 多行注入绕过白名单
                         if LoopbackSecurity.containsControlChars(cmd) || cmd.utf8.count > 1024 {

@@ -34,7 +34,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var frameSafeParallelWait: Bool = false   // 仅在 frameLock 内读写，供 ReplayKit 回调线程安全读取
     private var frameSafeTriggerBurstEnd: TimeInterval = 0 // 仅在 frameLock 内读写
 
-    private var ciContext: CIContext?
+    // 去掉 CIContext：在 50MB 扩展红线里省掉 GPU/色彩空间缓存占用，Vision 直接读 CVPixelBuffer
     private let fastCmdClient = FastCommandTCPClient(port: 18767)
     private var httpServer: LoopbackHTTPServer?
     private var mainBridgeOK = false
@@ -42,17 +42,25 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private let statusCacheLock = NSLock()
     private var cachedStatusData: Data? = nil
     private var lastStatusCacheTime: TimeInterval = 0
+    private var frameCounter = 0
+    private var didLogFirstOCR = false
     private lazy var ocrRequest: VNRecognizeTextRequest = {
         let r = VNRecognizeTextRequest()
-        r.recognitionLevel = .accurate
-        r.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
-        r.usesLanguageCorrection = true
+        // 轻量化 OCR：扩展内存上限约 50MB（ReplayKit 自身先占 20-25MB），accurate + 繁简英 + 语言纠错模型极易瞬间超内存被系统 jetsam 杀掉
+        r.recognitionLevel = .fast
+        r.recognitionLanguages = ["zh-Hans", "en-US"]
+        r.usesLanguageCorrection = false
         r.minimumTextHeight = 0.008
         return r
     }()
 
+    override init() {
+        super.init()
+        ExtTrace.log("扩展进程 SampleHandler init 完成")
+    }
+
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
-        ciContext = CIContext()
+        ExtTrace.log("broadcastStarted 回调进入")
 
         let server = LoopbackHTTPServer(
             onConfigData: { [weak self] data in self?.applyConfigData(data) },
@@ -68,7 +76,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
         )
         httpServer = server
         server.start()
+        ExtTrace.log("LoopbackHTTPServer.start() 已返回")
         fastCmdClient.start()
+        ExtTrace.log("fastCmdClient.start() 已返回")
         ocrQueue.async { [weak self] in self?.refreshStatusCache(force: true) }
 
         ocrQueue.async { [weak self] in
@@ -80,23 +90,29 @@ final class SampleHandler: RPBroadcastSampleHandler {
             self.syncFrameFlagsToMainLock()
             self.status.broadcasting = true
             self.status.lastAction = "后台抓屏识别已启动（指令由主 App 蓝牙统一发送）"
+            ExtTrace.log("开始预热 OCR 模型对象")
+            _ = self.ocrRequest
+            ExtTrace.log("OCR 模型请求对象预热完成")
             self.startBridgeHeartbeat()
         }
     }
 
     override func broadcastPaused() {
+        ExtTrace.log("broadcastPaused 系统回调")
         ocrQueue.async { [weak self] in
             self?.status.lastAction = "屏幕直播被系统暂停"
         }
     }
 
     override func broadcastResumed() {
+        ExtTrace.log("broadcastResumed 系统回调")
         ocrQueue.async { [weak self] in
             self?.status.lastAction = "屏幕直播继续运行"
         }
     }
 
     override func broadcastFinished() {
+        ExtTrace.log("broadcastFinished 系统回调")
         httpServer?.stop()
         fastCmdClient.stop()
         ocrQueue.async { [weak self] in
@@ -275,30 +291,28 @@ final class SampleHandler: RPBroadcastSampleHandler {
             let srcH = CVPixelBufferGetHeight(pixelBuffer)
             guard srcW > 0, srcH > 0 else { resetBusy(); return }
 
-            let scale = 640.0 / Double(srcW)
-            let targetW = 640.0
-            let targetH = (Double(srcH) * scale).rounded()
-            let ciImage = CIImage(cvPixelBuffer: pixelBuffer).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-
-            var cg: CGImage? = nil
-            if let ctx = ciContext {
-                cg = ctx.createCGImage(ciImage, from: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+            // 零拷贝直传 CVPixelBuffer 给 Vision（ARC 自动保活该帧至闭包结束），省去 CIImage/CGImage 分配
+            frameLock.lock()
+            frameCounter += 1
+            let fc = frameCounter
+            frameLock.unlock()
+            if fc == 1 {
+                ExtTrace.log("收到第 1 帧视频 \(srcW)x\(srcH)，投递 OCR 队列")
             }
-            guard let image = cg else { resetBusy(); return }
             ocrQueue.async { [weak self] in
-                self?.runOCR(image: image, grabUptime: grabUptime)
+                self?.runOCR(pixelBuffer: pixelBuffer, grabUptime: grabUptime, srcW: srcW, srcH: srcH)
             }
         }
     }
 
-    private func runOCR(image: CGImage, grabUptime: TimeInterval) {
+    private func runOCR(pixelBuffer: CVPixelBuffer, grabUptime: TimeInterval, srcW: Int, srcH: Int) {
         defer { syncFrameFlagsToMainLock(); refreshStatusCache(force: false); resetBusy() }
         autoreleasepool {
-            _runOCR(image: image, nowTs: Date().timeIntervalSince1970, grabUptime: grabUptime)
+            _runOCR(pixelBuffer: pixelBuffer, nowTs: Date().timeIntervalSince1970, grabUptime: grabUptime, srcW: srcW, srcH: srcH)
         }
     }
 
-    private func _runOCR(image: CGImage, nowTs: TimeInterval, grabUptime: TimeInterval) {
+    private func _runOCR(pixelBuffer: CVPixelBuffer, nowTs: TimeInterval, grabUptime: TimeInterval, srcW: Int, srcH: Int) {
         let currentConfig = config
         let earlyNowMs = nowTs * 1000.0
         status.autoClickEffective = currentConfig.autoClick
@@ -328,13 +342,22 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         let request = ocrRequest // 复用配置好的 VNRecognizeTextRequest，减少每帧分配与发热
 
-        let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
         let ocrStartUptime = ProcessInfo.processInfo.systemUptime
+        if !didLogFirstOCR {
+            didLogFirstOCR = true
+            ExtTrace.log("开始首次 OCR perform（尺寸 \(srcW)x\(srcH)）")
+        }
         do {
             try handler.perform([request])
         } catch {
+            ExtTrace.log("OCR perform 抛出异常: \(error.localizedDescription)")
             status.lastAction = "OCR 识别异常"
             return
+        }
+        let computeMsTmp = (ProcessInfo.processInfo.systemUptime - ocrStartUptime) * 1000.0
+        if status.ocrFrames == 0 {
+            ExtTrace.log(String(format: "首次 OCR 成功完成，耗时 %.0fms，识别条数 %ld", computeMsTmp, (request.results ?? []).count))
         }
 
         struct HitItem { let raw: String; let norm: String; let x: Double; let y: Double }
