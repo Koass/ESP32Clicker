@@ -335,35 +335,47 @@ struct HomeMergedView: View {
         }
     }
 
-    private var captureToolbarButton: some View {
-        HStack(spacing: 6) {
-            SystemBroadcastPickerBox()
-                .frame(width: 50, height: 40)
-                .background(Color.blue)
-                .cornerRadius(10)
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.blue.opacity(0.5), lineWidth: 1))
-            VStack(alignment: .leading, spacing: 1) {
-                Text("点蓝钮").font(.system(size: 11, weight: .bold))
-                Text("开抓屏").font(.system(size: 11, weight: .bold))
+    // 放在普通视图层级里的大标题右侧（iOS 17.2.x 下 RPSystemBroadcastPickerView 放导航栏 ToolbarItem 会导致启动无效会话）
+    private var topHeaderBar: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                Text("点击助手")
+                    .font(.system(size: 28, weight: .bold))
+                Spacer(minLength: 4)
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text("点蓝钮").font(.system(size: 12, weight: .bold))
+                    Text("开抓屏").font(.system(size: 12, weight: .bold))
+                }
+                .foregroundColor(.blue)
+                SystemBroadcastPickerBox()
+                    .frame(width: 62, height: 52)
             }
-            .foregroundColor(.blue)
+            Text("内嵌抓屏扩展：" + (SystemBroadcastPickerBox.embeddedExtensionBundleId() ?? "未检测到（请用 Sideloadly 连扩展一起签）"))
+                .font(.caption2)
+                .foregroundColor(SystemBroadcastPickerBox.embeddedExtensionBundleId() == nil ? Color.red : Color.secondary)
         }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 4)
     }
 
     var body: some View {
         NavigationView {
             ZStack {
                 Color(UIColor.systemGroupedBackground).ignoresSafeArea()
-                formContent
-                    .frame(maxWidth: 860)
+                VStack(spacing: 0) {
+                    topHeaderBar
+                        .frame(maxWidth: 860, alignment: .leading)
+                    formContent
+                        .frame(maxWidth: 860)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .navigationTitle("点击助手")
-            .navigationBarTitleDisplayMode(.large)
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarHidden(true)
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    captureToolbarButton
-                }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button("完成（收起键盘）") { hub.hideKeyboard() }.buttonStyle(.bordered)
@@ -478,7 +490,10 @@ struct HomeMergedView: View {
         Section(header: Text("2. 抓屏状态、后台保活与紧急停止")) {
             HStack(spacing: 8) {
                 Circle().fill(captureActiveNow ? Color.green : Color.gray).frame(width: 8, height: 8)
-                Text(captureActiveNow ? "屏幕抓屏运行中" : "抓屏未开启：点右上角大标题旁蓝钮开启（单点模式不用开）").font(.caption2).foregroundColor(.secondary).lineLimit(2)
+                Text(captureActiveNow ? "屏幕抓屏运行中" : "抓屏未开启：点顶部「点击助手」右侧蓝钮开启（单点模式不用开）").font(.caption2).foregroundColor(.secondary).lineLimit(2)
+            }
+            if SystemBroadcastPickerBox.embeddedExtensionBundleId() == nil {
+                Text("未检测到内嵌抓屏扩展 ScreenOCRExtension：请用 Sideloadly 签名时勾选/一起签入扩展，否则系统抓屏会提示无效会话。").font(.caption2).foregroundColor(.red).lineLimit(3)
             }
             Toggle("后台保活（切 App 持续点击）", isOn: Binding(get: { hub.keepAliveEnabled }, set: { hub.setKeepAlive($0) })).font(.caption)
             Toggle("按音量-键紧急停止脚本", isOn: Binding(get: { hub.volumeStopEnabled }, set: { hub.setVolumeStop($0) })).font(.caption)

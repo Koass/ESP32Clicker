@@ -5,19 +5,54 @@ import SwiftUI
 import ReplayKit
 
 struct SystemBroadcastPickerBox: UIViewRepresentable {
-    func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
-        let v = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 60, height: 60))
+    // 动态从 App 包内 PlugIns/*.appex/Info.plist 读取实际签名后的扩展 Bundle ID。
+    // Sideloadly 重签可能改写扩展 ID，若写死 AppID + ".ScreenOCR" 会导致「尝试开始无效的直播会话」。
+    static func embeddedExtensionBundleId() -> String? {
+        let fm = FileManager.default
+        var pluginDirs: [URL] = []
+        if let builtIn = Bundle.main.builtInPlugInsURL {
+            pluginDirs.append(builtIn)
+        }
+        pluginDirs.append(URL(fileURLWithPath: Bundle.main.bundlePath).appendingPathComponent("PlugIns"))
+        for dir in pluginDirs {
+            guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
+            let appexURLs = items.filter { $0.pathExtension == "appex" }
+            for url in appexURLs {
+                let infoURL = url.appendingPathComponent("Info.plist")
+                guard let data = try? Data(contentsOf: infoURL),
+                      let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else { continue }
+                if let nsExt = plist["NSExtension"] as? [String: Any],
+                   let point = nsExt["NSExtensionPointIdentifier"] as? String,
+                   point != "com.apple.broadcast-services-upload" {
+                    continue
+                }
+                if let bid = plist["CFBundleIdentifier"] as? String, !bid.isEmpty {
+                    return bid
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func applyConfig(to v: RPSystemBroadcastPickerView) {
         v.showsMicrophoneButton = false
-        let appId = Bundle.main.bundleIdentifier ?? "com.example.ESP32Clicker"
-        v.preferredExtension = appId + ".ScreenOCR"
+        // 找到真实内嵌扩展则精准指定；找不到则不设 preferredExtension，让系统弹出可用抓屏列表（避免写死错 ID 报无效会话）
+        v.preferredExtension = embeddedExtensionBundleId()
         v.tintColor = UIColor.white
         v.backgroundColor = UIColor.systemBlue
         v.layer.cornerRadius = 10
         v.clipsToBounds = true
+    }
+
+    func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
+        let v = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 62, height: 52))
+        Self.applyConfig(to: v)
         return v
     }
 
-    func updateUIView(_ uiView: RPSystemBroadcastPickerView, context: Context) {}
+    func updateUIView(_ uiView: RPSystemBroadcastPickerView, context: Context) {
+        Self.applyConfig(to: uiView)
+    }
 }
 
 struct SavedTextItem: Identifiable, Codable {

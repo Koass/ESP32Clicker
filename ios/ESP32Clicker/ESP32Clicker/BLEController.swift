@@ -150,16 +150,46 @@ final class BLEController: NSObject, ObservableObject {
         beginConnect(to: peripheral, fromAutoScan: false)
     }
 
+    // 单 ESP32 限制：本 App 只允许连接一个 ESP32-C3，断开所有除 targetId 以外的已连/正在连鼠标外设
+    private func disconnectExtraPeripherals(except targetId: UUID) {
+        var candidates: [CBPeripheral] = []
+        if let p = connectedPeripheral { candidates.append(p) }
+        for svc in [nusServiceUUID, hidServiceUUID] {
+            for p in centralManager.retrieveConnectedPeripherals(withServices: [svc]) {
+                candidates.append(p)
+            }
+        }
+        var seen = Set<UUID>()
+        for p in candidates {
+            guard p.identifier != targetId, !seen.contains(p.identifier) else { continue }
+            seen.insert(p.identifier)
+            guard isMouseCandidateName(p.name ?? "") || p.identifier == connectedPeripheral?.identifier else { continue }
+            if p.state == .connected || p.state == .connecting {
+                appendLog("单设备限制：本 App 只连一个 ESP32-C3，断开多余的 \(p.name ?? "设备")")
+                p.delegate = self
+                centralManager.cancelPeripheralConnection(p)
+            }
+        }
+    }
+
     private func beginConnect(to peripheral: CBPeripheral, fromAutoScan: Bool) {
         if fromAutoScan && sessionFailedPeripherals.contains(peripheral.identifier) { return }
         if centralManager.state != .poweredOn { return }
         connectWatchdog?.cancel()
         stopScan()
         manualDisconnect = false
-        isProbingChannel = true
+        // 切换目标前先把目标设为当前唯一目标，再清理并断开其它所有板子
         autoReconnectPeripheral = peripheral
+        if let old = connectedPeripheral, old.identifier != peripheral.identifier {
+            connectedPeripheral = nil
+            isChannelReady = false
+            rxCharacteristic = nil
+            txCharacteristic = nil
+        }
+        disconnectExtraPeripherals(except: peripheral.identifier)
+        isProbingChannel = true
         statusText = "正在连接 \(peripheral.name ?? "设备")..."
-        appendLog("连接设备：\(peripheral.name ?? "未知")")
+        appendLog("连接设备：\(peripheral.name ?? "未知")（仅保持这一个连接）")
         centralManager.connect(peripheral, options: nil)
 
         // 25 秒连接/验证看门狗：超时未就绪 NUS 控制通道则清理并继续找真鼠标（防假设备 DoS 卡死）
@@ -201,17 +231,20 @@ final class BLEController: NSObject, ObservableObject {
         connectWatchdog?.cancel()
         isProbingChannel = false
         manualDisconnect = true
-        autoReconnectPeripheral = nil
         isAutoClicking = false
         isScheduledWaiting = false
         pendingCommands.removeAll()
+        let current = connectedPeripheral ?? autoReconnectPeripheral
         if let p = connectedPeripheral, p.state == .connected {
             send("STOP")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+        }
+        autoReconnectPeripheral = nil
+        // 断开当前目标之外的所有多余连接，再断开当前目标
+        disconnectExtraPeripherals(except: current?.identifier ?? UUID())
+        if let p = current {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
                 self?.centralManager.cancelPeripheralConnection(p)
             }
-        } else if let p = autoReconnectPeripheral {
-            centralManager.cancelPeripheralConnection(p)
         }
         statusText = "已断开连接"
     }
@@ -618,6 +651,13 @@ extension BLEController: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        // 非当前目标的迟到连接：立即断开，绝不允许 App 同时保持两块板子连接
+        if let target = autoReconnectPeripheral, target.identifier != peripheral.identifier {
+            appendLog("已拒绝迟到的额外连接（只保留一个 ESP32-C3）：\(peripheral.name ?? "")")
+            centralManager.cancelPeripheralConnection(peripheral)
+            return
+        }
+        disconnectExtraPeripherals(except: peripheral.identifier)
         connectedPeripheral = peripheral
         peripheral.delegate = self
         // 注意：此处不保存 savedPeripheralKey！等收到真实固件 PONG 回执验证后再保存 UUID
@@ -627,6 +667,7 @@ extension BLEController: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard peripheral.identifier == autoReconnectPeripheral?.identifier || peripheral.identifier == connectedPeripheral?.identifier else { return }
         let wasProbing = isProbingChannel
         clearPeripheralState()
         let desc = error?.localizedDescription ?? "未知错误"
@@ -647,6 +688,11 @@ extension BLEController: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        // 被我们主动清掉的多余/旧板子掉线：只忽略回调，绝不清掉当前唯一目标的状态
+        guard peripheral.identifier == connectedPeripheral?.identifier || peripheral.identifier == autoReconnectPeripheral?.identifier else {
+            appendLog("多余连接已释放：\(peripheral.name ?? "")（不影响当前板子连接）")
+            return
+        }
         appendLog("连接断开\(error != nil ? "（\(error!.localizedDescription)）" : "")")
         if let err = error, (err.localizedDescription.lowercased().contains("pairing") || err.localizedDescription.contains("配对")) {
             pairingErrorHint = true
