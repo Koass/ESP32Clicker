@@ -895,7 +895,7 @@ void setup() {
   delay(200);
   pinMode(BOOT_PIN, INPUT_PULLUP);
 
-  Serial.println("=== ESP32-C3 HID Clicker v2.6.6 启动（刷机随机蓝牙名+单设备独占版） ===");
+  Serial.println("=== ESP32-C3 HID Clicker v2.6.7 启动（广播名溢出修复版+单机独占） ===");
 
   // 若镜像已被刷机脚本写入随机名则用随机名，否则回退默认名
   String baked = String(g_bakedBleName);
@@ -930,14 +930,26 @@ void setup() {
   pServer->start();
 
   auto pAdv = NimBLEDevice::getAdvertising();
-  pAdv->addServiceUUID(hid->getHidService()->getUUID());
-  pAdv->addServiceUUID(nusService->getUUID());
-  pAdv->setAppearance(HID_MOUSE);
-  pAdv->setName(g_bakedBleName);
+  // 广播分包修复（v2.6.7）：此前把 HID(4B)+NUS 128bit(19B)+外观(4B)+Flags(3B)+名字(12B)=42B 塞进 31B 主广播，
+  // 导致 setName 因超长静默失败，广播里完全没有名字 -> iOS 显示为无名「配件」，App 扫描因读不到名字过滤丢弃！
+  // 现在主包只放 Flags(3B)+HID(4B)+鼠标外观(4B)+完整名字(12B)=23B（稳定完整广播名）；
+  // 128-bit NUS 服务 UUID(19B) 单独放进扫描响应包（不超过 31B）。
+  pAdv->enableScanResponse(true);
+  NimBLEAdvertisementData advData;
+  advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
+  advData.addServiceUUID(hid->getHidService()->getUUID());
+  advData.setAppearance(HID_MOUSE);
+  advData.setName(g_bakedBleName);
+  bool advSetOk = pAdv->setAdvertisementData(advData);
+
+  NimBLEAdvertisementData scanData;
+  scanData.addServiceUUID(nusService->getUUID());
+  bool scanSetOk = pAdv->setScanResponseData(scanData);
   pAdv->start();
 
   g_rxBuffer.reserve(256);
-  Serial.println("广播已开启：固定蓝牙名 " + String(g_bakedBleName));
+  Serial.printf("广播已开启：固定蓝牙名 %s（主包 %uB ok=%d，扫描响应 %uB ok=%d）
+", g_bakedBleName, (unsigned)advData.getPayload().size(), advSetOk ? 1 : 0, (unsigned)scanData.getPayload().size(), scanSetOk ? 1 : 0);
   Serial.println("新功能指令：ABSEQ / ATABSEQ / DUAL / ATDUAL / TAPAT / TIME / NOW / AT / CLEARBONDS");
 }
 

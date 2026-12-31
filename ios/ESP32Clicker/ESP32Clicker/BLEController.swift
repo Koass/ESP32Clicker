@@ -145,6 +145,13 @@ final class BLEController: NSObject, ObservableObject {
         isScanning = false
     }
 
+    // 自动补扫：仅在蓝牙已开启、未连接、未在扫描/验证且用户没有手动点过「断开」时启动扫描
+    func autoConnectIfIdle() {
+        guard centralManager.state == .poweredOn else { return }
+        if isChannelReady || isProbingChannel || isScanning || manualDisconnect { return }
+        startScanning(resetFailedSet: true)
+    }
+
     func connect(to peripheral: CBPeripheral) {
         sessionFailedPeripherals.remove(peripheral.identifier)
         beginConnect(to: peripheral, fromAutoScan: false)
@@ -600,6 +607,10 @@ extension BLEController: CBCentralManagerDelegate {
                 connect(to: p)
                 break
             }
+            // 冷启动自动开始扫描（此前漏掉 startScanning，状态写自动连接中但实际未扫描）
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                self?.autoConnectIfIdle()
+            }
         case .unauthorized:
             isBluetoothReady = false
             statusText = "无蓝牙权限：请到 设置 -> 隐私与安全性 -> 蓝牙 中允许本 App"
@@ -617,19 +628,22 @@ extension BLEController: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        let advName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
-        let name = advName ?? peripheral.name ?? ""
-        guard !name.isEmpty else { return }
-
-        // 只显示鼠标类候选设备（Mouse- 随机名、ESP32-Mouse、或广播 HID 服务的设备），且绝不自动连接
         let serviceUUIDs = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
-        let isMouseName = name.hasPrefix("Mouse-") || name.hasPrefix("ESP32")
-        let hasHID = serviceUUIDs.contains(hidServiceUUID)
-        guard isMouseName || hasHID else { return }
+        let overflowUUIDs = advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] ?? []
+        let allAdvUUIDs = serviceUUIDs + overflowUUIDs
+        let hasHID = allAdvUUIDs.contains(hidServiceUUID)
+        let hasNUSAdv = allAdvUUIDs.contains(nusServiceUUID)
+        let advName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+        let rawName = advName ?? peripheral.name ?? ""
+        guard !rawName.isEmpty || (hasHID && hasNUSAdv) else { return }
+        let name = rawName.isEmpty ? "Mouse-未广播名" : rawName
 
-        // 自动连接目标要求：鼠标类名字 AND 广播确实包含 HID(1812) 或 NUS 服务 UUID（拒绝纯改名伪造的无服务设备）
-        let hasNUSAdv = serviceUUIDs.contains(nusServiceUUID)
-        let isAutoTarget = isMouseName && (hasHID || hasNUSAdv)
+        // 只显示鼠标类候选设备（Mouse- 随机名、ESP32-Mouse、或广播 HID 服务的设备）
+        let isMouseName = rawName.hasPrefix("Mouse-") || rawName.hasPrefix("ESP32")
+        guard isMouseName || hasHID || hasNUSAdv else { return }
+
+        // 自动连接候选：鼠标名前缀即可候选（NUS 可能在扫描响应；后续 NUS 服务发现 + PONG 回执严格验证真伪）
+        let isAutoTarget = isMouseName || (hasHID && hasNUSAdv)
         let item = DiscoveredDevice(id: peripheral.identifier, peripheral: peripheral,
                                     name: name, rssi: RSSI.intValue, isTargetName: isAutoTarget)
         if let idx = discoveredDevices.firstIndex(where: { $0.id == peripheral.identifier }) {

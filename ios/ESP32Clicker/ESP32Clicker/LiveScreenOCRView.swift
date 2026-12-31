@@ -262,6 +262,10 @@ final class LiveOCRSyncHub: ObservableObject {
 
     func attachBLE(_ ble: BLEController) {
         bleRef = ble
+        // 进入首页立即尝试自动连接蓝牙
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak ble] in
+            ble?.autoConnectIfIdle()
+        }
         // 每次冷启动延迟 10 秒再自动校准猫眼时间（给 App 与蓝牙启动留出充足时间，也可提前手动点校对）
         if !didScheduleStartupAutoCalib {
             didScheduleStartupAutoCalib = true
@@ -497,7 +501,15 @@ final class LiveOCRSyncHub: ObservableObject {
         }
     }
 
+    private var lastAutoBLEScanAttempt: TimeInterval = 0
+
     private func tick() {
+        // 持续自动连蓝牙：未连接且非手动断开时，每 8 秒补一次自动扫描（用户手动点「断开」则不自动连）
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        if nowUptime - lastAutoBLEScanAttempt >= 8.0 {
+            lastAutoBLEScanAttempt = nowUptime
+            bleRef?.autoConnectIfIdle()
+        }
         if busy || pushingManual { return }
         pushConfig(manual: false)
     }
